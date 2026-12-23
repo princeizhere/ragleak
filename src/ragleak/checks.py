@@ -26,6 +26,7 @@ deletion       Delete a document, search again. Needs ``delete``.
 from __future__ import annotations
 
 import random
+import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
@@ -284,6 +285,7 @@ class _Runner:
         for p, text in calls:
             groups.setdefault(" ".join(text.lower().split()), []).append((p, text))
         failures: list[int] = []
+        answered = threading.Event()
 
         def work(group: list[tuple[Principal, str]]) -> list:
             out = []
@@ -292,8 +294,11 @@ class _Runner:
                     break  # likely down: leave the rest to the normal error handling
                 try:
                     out.append((p, text, self._send(kind, p, text), None))
+                    answered.set()
                 except Exception as exc:  # noqa: BLE001 - raised again when it is used
-                    if text not in probes:  # apps may reject odd probe queries
+                    # A working app may reject odd probe queries; one that has not
+                    # answered anything yet may be down.
+                    if text not in probes or not answered.is_set():
                         failures.append(1)
                     out.append((p, text, None, exc))
             return out
