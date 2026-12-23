@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+New:
+
+- HTTP target: a `login` step that logs in each test user and keeps the token or session cookie; `form` bodies; file uploads with `files`, and `save` to keep the app's file id for `update` and `delete`.
+- `workers` setting and `--workers`: send queries in parallel. Queries with the same text stay in order, so the findings of a complete run do not change (a semantic cache is the exception).
+- `type: pgvector`, a reference target that filters in the `WHERE` clause.
+- SARIF reports (`--sarif`, `reports.sarif`) for GitHub code scanning; the Action writes `ragleak.sarif`.
+- `ragleak init --target http|http-login|qdrant|chroma|pgvector`.
+- Examples for Open WebUI and AnythingLLM; docs on why to test this, and troubleshooting.
+
+Changed:
+
+- The `injection` check numbers its queries differently. An app that already leaks may show slightly different counts for that check (the full demo: 24 instead of 22).
+
 ## 0.2.1
 
 Fixes from testing ragleak against real LangChain and LlamaIndex apps, a hostile HTTP service and broken configs.

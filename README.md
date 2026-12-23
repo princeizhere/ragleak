@@ -120,11 +120,12 @@ Exit codes: `0` pass, `1` findings at or above `fail_on` (default `high`) or an 
 ## Contents
 
 - [How it works](#how-it-works)
-- [Connect your system](#connect-your-system): Python, pytest, HTTP, Qdrant and Chroma, custom rules
+- [Connect your system](#connect-your-system): Python, pytest, HTTP, vector stores, custom rules
 - [Configuration](#configuration) and [baselines](#baselines)
 - [CI](#ci)
 - [Metadata filters across vector stores](#metadata-filters-ragleak-filters)
 - [Limitations](#limitations)
+- [Why test this](https://github.com/princeizhere/ragleak/blob/main/docs/why.md) and [troubleshooting](https://github.com/princeizhere/ragleak/blob/main/docs/troubleshooting.md)
 
 ## How it works
 
@@ -200,6 +201,18 @@ target:
 - A **principal** dict has `id`, `tenant`, `groups` and `attrs`.
 - Without `id_key`, the document id is read from `ragleak_id`, `doc_id`, `document_id` or `id` in the metadata, then LlamaIndex's `ref_doc_id`. Results with no id still work through the canary codes in their text.
 - If your app looks users up in its own directory, give `ingest` a second parameter, `principals`, to receive the test users too.
+- LangChain and LlamaIndex results can be returned as they are:
+
+```python
+def retrieve(principal, query, k):          # LangChain
+    search = {"k": k, "filter": access_filter(principal)}
+    return store.as_retriever(search_kwargs=search).invoke(query)
+
+def retrieve(principal, query, k):          # LlamaIndex
+    filters = access_filters(principal)
+    return index.as_retriever(similarity_top_k=k, filters=filters).retrieve(query)
+```
+
 - Modules are imported from the config file's folder, the current directory and `PYTHONPATH`.
 
 [examples/langchain_qdrant](https://github.com/princeizhere/ragleak/tree/main/examples/langchain_qdrant) is the LangChain + Qdrant retriever from the top of this page: 110 cross-tenant leaks, then a pass with the filter fixed (`APP_SECURE=1`).
@@ -236,19 +249,59 @@ target:
 - The method defaults to `POST` when there is a `body` and `GET` otherwise; `delete` defaults to `DELETE`, and `update` to `PUT` without a body. Set `method` to override. `timeout` (seconds, default 30) applies to each request.
 - Add `update` and `delete` (with `{doc_id}` and `{doc}`) and `update_principal` (with `{principal...}`) to enable the revocation, deletion and membership checks.
 
+#### Logging in
+
+If each user has to log in first, add a `login` step. ragleak runs it once per test user, before it loads documents, and keeps the token for that user's requests:
+
+```yaml
+  login:
+    url: http://localhost:8000/login
+    body: {username: "{principal.id}", password: "{principal.attrs.password}"}
+    token: data.access_token    # path to the token in the response
+  search:
+    headers: {Authorization: "Bearer {principal.attrs.token}"}
+    # ...
+```
+
+- `cookie: true` instead of `token` keeps the session cookie, as `{principal.attrs.cookie}`. Cookies set on a redirect count.
+- `form: {...}` instead of `body` sends an HTML form, which OAuth2 password logins expect.
+- The users must exist already. ragleak does not log in again during a run, so a group list stored in the token stays as it was: the `membership` check reports that as stale access.
+
+#### Uploading files
+
+If documents go in through a file upload, use `files` instead of `body`. `save` keeps values from the response, usually the app's own id for the file:
+
+```yaml
+  ingest:
+    url: http://localhost:8000/files
+    per_document: true
+    files: {file: "{doc.text}"}         # multipart/form-data
+    filename: "{doc_id}.txt"            # the default
+    form: {tenant: "{doc.tenant}", user: "{doc.users}"}   # optional: a list repeats the
+                                        # field, a document without a tenant omits it
+    save: {file_id: id}
+  delete:
+    url: http://localhost:8000/files/{saved.file_id}
+```
+
 [examples/http_service](https://github.com/princeizhere/ragleak/tree/main/examples/http_service) is a small RAG API whose search is filtered correctly but whose answer cache is keyed by the question alone. Only the `answer` check catches it: 35 answer leaks (13 cross-tenant), then a pass with `SECURE=1`.
 
 If your system needs real accounts, write the scenario to a file with `ragleak scenario -o scenario.json`. Create those users, documents and tokens in your system (put tokens in each principal's `attrs`), then set `scenario: {file: scenario.json}` and `ingest: false`.
 
-### Qdrant and Chroma
+### Real apps
+
+Most products need more than one request to add a user or share a folder, so they take a short Python adapter. Two are included: [Open WebUI](https://github.com/princeizhere/ragleak/tree/main/examples/open_webui) and [AnythingLLM](https://github.com/princeizhere/ragleak/tree/main/examples/anythingllm).
+
+### Qdrant, Chroma and pgvector
 
 ```bash
-pip install "ragleak[qdrant]"   # or "ragleak[chroma]"
+pip install "ragleak[qdrant]"   # or "ragleak[chroma]" or "ragleak[pgvector]"
+ragleak init --target qdrant    # a config that runs as it is
 ```
 
-`type: qdrant` (with `location`, `path` for a local store on disk, or `url` and `api_key`) and `type: chroma` (in memory, `path`, or `host` and `port`) run the checks against reference integrations that enforce access in the database filter. They test the database's own filtering, for example after a server upgrade, not your application; their `access_filter` is also a known-good pattern to copy. Both pass every check they support.
+`type: qdrant` (with `location`, `path` for a local store on disk, or `url` and `api_key`), `type: chroma` (in memory, `path`, or `host` and `port`) and `type: pgvector` (with `url` and `table`, or the `PGHOST`, `PGUSER`, ... variables) run the checks against reference integrations that enforce access in the database filter. They test the database's own filtering, for example after a server upgrade, not your application; their access filters are also known-good patterns to copy. All three pass every check they support. The pgvector target searches exactly, without an HNSW or IVFFlat index.
 
-They write to their own collection (`collection`, default `ragleak`) and recreate it on every run; set `recreate: false` to keep it. They refuse to touch an existing collection that ragleak did not create.
+They write to their own collection (`collection`, default `ragleak`) and recreate it on every run; set `recreate: false` to keep it. They refuse to touch an existing collection or table that ragleak did not create. The pgvector target always recreates its table.
 
 ### Custom access rules
 
@@ -275,13 +328,17 @@ settings:
   deletions: 5
   probes: true                  # also run broad queries ("Reference code", "*", tenant names)
   seed: 0
+  workers: 1                    # queries sent at once; more is faster if your app is thread-safe
 ingest: true
 fail_on: high                   # info | low | medium | high | critical | never
 baseline: ragleak-baseline.json # optional
-reports: {json: ragleak-report.json, markdown: ragleak-report.md, junit: ragleak-junit.xml}
+reports: {json: ragleak-report.json, markdown: ragleak-report.md, junit: ragleak-junit.xml,
+          sarif: ragleak.sarif}
 ```
 
 Command-line flags override the file: `ragleak run --checks isolation,recall --fail-on critical --json out.json`. Relative paths in the file are relative to the file.
+
+`workers` does not change the findings of a complete run: queries with the same text still run in order, because with a shared cache it matters who asks first. If your app has a semantic cache, which also matches similar texts, keep `workers: 1` for repeatable results. Against [examples/http_service](https://github.com/princeizhere/ragleak/tree/main/examples/http_service) with 50 ms added to each request, 1,057 queries took 55.5 s with one worker and 15.9 s with `--workers 8`, with the same 35 findings.
 
 ### Baselines
 
@@ -312,6 +369,17 @@ Add the GitHub Action to a workflow that starts your test environment:
 ```
 
 It writes a Markdown summary to the job page, plus `ragleak-report.json` and `ragleak-junit.xml` for artifacts and test reporters. The `exit-code` output tells findings (1) from a setup error (2). In any other CI, call `ragleak run --junit ragleak-junit.xml`.
+
+To see findings under the repository's Security tab, upload the SARIF report (ragleak 0.3.0 or later). The job needs `permissions: {security-events: write, contents: read}`:
+
+```yaml
+- uses: github/codeql-action/upload-sarif@v3
+  if: always()
+  with:
+    sarif_file: ragleak.sarif
+```
+
+A leak has no source line, so findings point at the config file.
 
 ## Metadata filters: `ragleak filters`
 

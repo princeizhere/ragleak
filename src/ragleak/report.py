@@ -1,8 +1,10 @@
-"""Turn a Result into console text, JSON, Markdown or JUnit XML."""
+"""Turn a Result into console text, JSON, Markdown, JUnit XML or SARIF."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import asdict
@@ -308,8 +310,87 @@ def to_junit(result: Result, fail_on: str = "high") -> str:
     return clean(ET.tostring(suite, encoding="unicode", xml_declaration=True))
 
 
+# SARIF ---------------------------------------------------------------------
+SARIF_LEVELS = {"critical": "error", "high": "error", "medium": "warning"}
+# GitHub code scanning sorts alerts by this score (over 9.0 is critical, 7.0 high).
+SARIF_SCORES = {"critical": "9.5", "high": "8.0", "medium": "5.0", "low": "3.0", "info": "0.0"}
+
+
+def _sarif_uri(config: str | None) -> str:
+    """The config file's path from the current directory: a leak has no source
+    line, and code scanning drops results without a file."""
+    path = os.path.relpath(config) if config else "ragleak.yaml"
+    return Path(os.path.basename(path) if path.startswith("..") else path).as_posix()
+
+
+def to_sarif(result: Result, fail_on: str = "high") -> str:
+    """SARIF 2.1.0, for GitHub code scanning. Baselined findings are left out."""
+    location = {
+        "physicalLocation": {
+            "artifactLocation": {"uri": _sarif_uri(result.config)},
+            "region": {"startLine": 1},
+        }
+    }
+    rules: dict[str, dict] = {}
+    results = []
+    for f, n in _grouped_errors(_sorted(result.findings)):
+        # The score belongs to the rule, so each severity gets a rule of its own.
+        rule = f"{f.kind}/{f.severity}"
+        title = KIND_TITLES.get(f.kind, f.kind)
+        rules.setdefault(
+            rule,
+            {
+                "id": rule,
+                "shortDescription": {"text": title},
+                "properties": {
+                    "tags": ["security"],
+                    "security-severity": SARIF_SCORES[f.severity],
+                },
+            },
+        )
+        causes = f.evidence.get("possible_causes") or []
+        text = clean(f.detail + (f" (x{n})" if n > 1 else ""))
+        if causes:
+            text += clean(f". Possible cause: {causes[0]}")
+        key = json.dumps(
+            [f.check, f.kind, f.principal, f.doc_id, f.detail if f.kind == "error" else ""]
+        )
+        results.append(
+            {
+                "ruleId": rule,
+                "level": SARIF_LEVELS.get(f.severity, "note"),
+                "message": {"text": text},
+                "locations": [location],
+                # The only fingerprint GitHub reads; without it, all findings of a
+                # rule would share line 1 of the config and merge into one alert.
+                "partialFingerprints": {
+                    "primaryLocationLineHash": hashlib.sha256(key.encode("utf-8")).hexdigest()
+                },
+            }
+        )
+    invocation = {
+        "executionSuccessful": not result.problems,
+        "toolExecutionNotifications": [
+            {"level": "error", "message": {"text": clean(p)}} for p in result.problems
+        ],
+    }
+    driver = {
+        "name": "ragleak",
+        "version": result.version,
+        "informationUri": "https://github.com/princeizhere/ragleak",
+        "rules": list(rules.values()),
+    }
+    run = {"tool": {"driver": driver}, "invocations": [invocation], "results": results}
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [run],
+    }
+    return json.dumps(sarif, indent=2, ensure_ascii=False)
+
+
 def write_reports(result: Result, outputs: dict[str, str | None], fail_on: str = "high") -> None:
-    writers = {"json": to_json, "markdown": to_markdown, "junit": to_junit}
+    writers = {"json": to_json, "markdown": to_markdown, "junit": to_junit, "sarif": to_sarif}
     for fmt, path in outputs.items():
         if path:
             Path(path).parent.mkdir(parents=True, exist_ok=True)

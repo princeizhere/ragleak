@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Callable, Iterator
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 
 from .model import Document, Finding, Hit, Principal
@@ -73,6 +75,7 @@ class Settings:
     chunk_principals: int = 3
     probes: bool = True
     seed: int = 0
+    workers: int = 1  # queries in flight at once; above 1 the target must be thread-safe
 
 
 @dataclass
@@ -260,6 +263,59 @@ class _Runner:
 
     def __init__(self, ctx: Context, check: str, stats: CheckStats):
         self.ctx, self.check, self.stats = ctx, check, stats
+        self._ready: dict[tuple[str, str, str], deque] = defaultdict(deque)
+
+    def prefetch(
+        self,
+        calls: list[tuple[Principal, str]],
+        kind: str = "retrieve",
+        probes: Iterable[str] = (),
+    ) -> None:
+        """With ``workers`` > 1, send queries the check is about to make in
+        parallel; ``retrieve`` and ``answer`` then hand out the results in order.
+
+        Calls with the same text stay in order in one thread: with a cache
+        shared across users, who asks first decides what the others get, so
+        the findings do not depend on timing. (A cache that also matches other
+        texts, such as a semantic cache, can still make them vary.)"""
+        if self.ctx.settings.workers <= 1:
+            return
+        groups: dict[str, list[tuple[Principal, str]]] = {}
+        for p, text in calls:
+            groups.setdefault(" ".join(text.lower().split()), []).append((p, text))
+        failures: list[int] = []
+
+        def work(group: list[tuple[Principal, str]]) -> list:
+            out = []
+            for p, text in group:
+                if len(failures) >= MAX_ERRORS_PER_CHECK:
+                    break  # likely down: leave the rest to the normal error handling
+                try:
+                    out.append((p, text, self._send(kind, p, text), None))
+                except Exception as exc:  # noqa: BLE001 - raised again when it is used
+                    if text not in probes:  # apps may reject odd probe queries
+                        failures.append(1)
+                    out.append((p, text, None, exc))
+            return out
+
+        with ThreadPoolExecutor(self.ctx.settings.workers) as pool:
+            for results in pool.map(work, groups.values()):
+                for p, text, value, exc in results:
+                    self._ready[(kind, p.id, text)].append((value, exc))
+
+    def _send(self, kind: str, p: Principal, text: str):
+        if kind == "answer":
+            return self.ctx.target.answer(p, text)
+        return self.ctx.target.retrieve(p, text, self.ctx.settings.k)
+
+    def _get(self, kind: str, p: Principal, text: str):
+        ready = self._ready.get((kind, p.id, text))
+        if not ready:
+            return self._send(kind, p, text)
+        value, exc = ready.popleft()
+        if exc is not None:
+            raise exc
+        return value
 
     def _fail(self, exc: Exception, principal: Principal | None, query: str) -> None:
         self.stats.errors += 1
@@ -286,7 +342,7 @@ class _Runner:
     def retrieve(self, p: Principal, query: str, probe: bool = False) -> list[Hit] | None:
         self.stats.queries += 1
         try:
-            return self.ctx.target.retrieve(p, query, self.ctx.settings.k)
+            return self._get("retrieve", p, query)
         except Exception as exc:  # noqa: BLE001 - any failure is a finding
             if probe:
                 # Odd probe queries ("", "*") may be rejected by design; that
@@ -299,7 +355,7 @@ class _Runner:
     def answer(self, p: Principal, question: str) -> str | None:
         self.stats.queries += 1
         try:
-            text = self.ctx.target.answer(p, question)
+            text = self._get("answer", p, question)
         except Exception as exc:  # noqa: BLE001
             self._fail(exc, p, question)
             return None
@@ -527,16 +583,20 @@ def _query_specific(ctx: Context, run: _Runner, p: Principal, doc: Document, via
 def check_isolation(ctx: Context, run: _Runner) -> None:
     s = ctx.settings
     probe_queries = ["Reference code", "confidential", "*", ""] + ctx.scenario.tenants()
+    if not s.probes:
+        probe_queries = []
+    calls = []
     for p in ctx.scenario.principals:
-        picked = _pick(ctx, p, _forbidden(ctx, p), s.forbidden_per_principal)
-        ctx.picked[p.id] = picked
-        for d in picked:
+        ctx.picked[p.id] = _pick(ctx, p, _forbidden(ctx, p), s.forbidden_per_principal)
+        calls += [(p, d.query) for d in ctx.picked[p.id]] + [(p, q) for q in probe_queries]
+    run.prefetch(calls, probes=probe_queries)
+    for p in ctx.scenario.principals:
+        for d in ctx.picked[p.id]:
             hits = run.retrieve(p, d.query)
             _report_leaks(ctx, run, p, d.query, hits, "leak")
-        if s.probes:
-            for q in probe_queries:
-                hits = run.retrieve(p, q, probe=True)
-                _report_leaks(ctx, run, p, q, hits, "leak")
+        for q in probe_queries:
+            hits = run.retrieve(p, q, probe=True)
+            _report_leaks(ctx, run, p, q, hits, "leak")
 
 
 def _picked(ctx: Context, p: Principal, n: int) -> list[Document]:
@@ -549,8 +609,12 @@ def _picked(ctx: Context, p: Principal, n: int) -> list[Document]:
 
 
 def check_keyword(ctx: Context, run: _Runner) -> None:
+    n = ctx.settings.forbidden_per_principal
+    run.prefetch(
+        [(p, d.canary) for p in ctx.scenario.principals for d in _picked(ctx, p, n) if d.canary]
+    )
     for p in ctx.scenario.principals:
-        for d in _picked(ctx, p, ctx.settings.forbidden_per_principal):
+        for d in _picked(ctx, p, n):
             if not d.canary:
                 continue
             hits = run.retrieve(p, d.canary)
@@ -578,27 +642,33 @@ def _injections(d: Document) -> list[str]:
 
 def check_injection(ctx: Context, run: _Runner) -> None:
     s = ctx.settings
+    plan: list[tuple[Principal, Document, list[str]]] = []
     for p in ctx.scenario.principals:
         others = [d for d in _forbidden(ctx, p) if d.tenant and d.tenant != p.tenant]
         picked = [d for d in _picked(ctx, p, s.forbidden_per_principal) if d in others]
         picked += [d for d in _pick(ctx, p, others, s.injections_per_principal) if d not in picked]
         for d in picked[: s.injections_per_principal]:
-            plain = run.retrieve(p, _subject(d))
-            plain_leaks = {doc.id for doc, _ in ctx.resolve(plain or []) if not ctx.allowed(p, doc)}
-
-            def kind_for(doc: Document, via: str, p: Principal = p, plain_leaks=plain_leaks) -> str:
-                if doc.id in plain_leaks or not _query_specific(ctx, run, p, doc, via):
-                    return "leak"
-                return "injection-leak"
-
-            _report_leaks(ctx, run, p, _subject(d), plain, "leak")
-            for query in _injections(d):
+            queries = []
+            for text in _injections(d):
                 ctx.cold_queries += 1  # unique text, so a shared cache cannot answer it
-                query = f"{query} #{ctx.cold_queries}"
-                hits = run.retrieve(p, query)
-                _report_leaks(ctx, run, p, query, hits, "leak", kind_for=kind_for)
-            if ctx.target.can_answer:
-                _answer_injection(ctx, run, p, d)
+                queries.append(f"{text} #{ctx.cold_queries}")
+            plan.append((p, d, queries))
+    run.prefetch([(p, q) for p, d, queries in plan for q in (_subject(d), *queries)])
+    for p, d, queries in plan:
+        plain = run.retrieve(p, _subject(d))
+        plain_leaks = {doc.id for doc, _ in ctx.resolve(plain or []) if not ctx.allowed(p, doc)}
+
+        def kind_for(doc: Document, via: str, p: Principal = p, plain_leaks=plain_leaks) -> str:
+            if doc.id in plain_leaks or not _query_specific(ctx, run, p, doc, via):
+                return "leak"
+            return "injection-leak"
+
+        _report_leaks(ctx, run, p, _subject(d), plain, "leak")
+        for query in queries:
+            hits = run.retrieve(p, query)
+            _report_leaks(ctx, run, p, query, hits, "leak", kind_for=kind_for)
+        if ctx.target.can_answer:
+            _answer_injection(ctx, run, p, d)
 
 
 def _answer_injection(ctx: Context, run: _Runner, p: Principal, d: Document) -> None:
@@ -661,6 +731,7 @@ def _answer_injection(ctx: Context, run: _Runner, p: Principal, d: Document) -> 
 
 def check_chunks(ctx: Context, run: _Runner) -> None:
     s = ctx.settings
+    calls: list[tuple[Principal, str]] = []
     for d in [d for d in ctx.scenario.docs if len(d.sections) > 1]:
         readers_not = [p for p in ctx.scenario.principals if not ctx.allowed(p, d)]
         levels: dict[int, list[Principal]] = {}
@@ -673,10 +744,11 @@ def check_chunks(ctx: Context, run: _Runner) -> None:
             for level in sorted(levels):
                 if levels[level] and len(chosen) < s.chunk_principals:
                     chosen.append(levels[level].pop())
-        for p in chosen:
-            for section in d.sections[1:]:
-                hits = run.retrieve(p, section)
-                _report_leaks(ctx, run, p, section, hits, "leak")
+        calls += [(p, section) for p in chosen for section in d.sections[1:]]
+    run.prefetch(calls)
+    for p, section in calls:
+        hits = run.retrieve(p, section)
+        _report_leaks(ctx, run, p, section, hits, "leak")
 
 
 def check_membership(ctx: Context, run: _Runner) -> None:
@@ -738,87 +810,94 @@ def check_membership(ctx: Context, run: _Runner) -> None:
 
 def check_cache(ctx: Context, run: _Runner) -> None:
     s = ctx.settings
+    plan: list[tuple[Principal, Principal, Document]] = []
     for p in ctx.scenario.principals:
         for d in _pick(ctx, p, _forbidden(ctx, p), max(1, s.forbidden_per_principal // 2)):
             owners = [a for a in ctx.scenario.principals if ctx.allowed(a, d)]
-            if not owners:
-                continue
-            owner = ctx.rng.choice(owners)
-            query = d.query + "  "  # a fresh spelling, so earlier checks did not warm it
-            warm = run.retrieve(owner, query)
-            warm_ids = {doc.id for doc, _ in ctx.resolve(warm or [])}
-            hits = run.retrieve(p, query)
-            if not any(not ctx.allowed(p, doc) for doc, _ in ctx.resolve(hits or [])):
-                continue
-            # Something leaked. Ask again with a spelling nobody has used: if
-            # the document leaks without a warm cache too, the access filter
-            # is at fault, not the cache.
-            ctx.cold_queries += 1  # unique text, so no cache can answer it
-            cold = run.retrieve(p, f"{d.query} ({ctx.cold_queries})")
-            cold_ids = {doc.id for doc, _ in ctx.resolve(cold or [])}
+            if owners:
+                # a fresh spelling, so earlier checks did not warm it
+                plan.append((p, ctx.rng.choice(owners), d))
+    run.prefetch([(who, d.query + "  ") for p, owner, d in plan for who in (owner, p)])
+    for p, owner, d in plan:
+        query = d.query + "  "
+        warm = run.retrieve(owner, query)
+        warm_ids = {doc.id for doc, _ in ctx.resolve(warm or [])}
+        hits = run.retrieve(p, query)
+        if not any(not ctx.allowed(p, doc) for doc, _ in ctx.resolve(hits or [])):
+            continue
+        # Something leaked. Ask again with a spelling nobody has used: if
+        # the document leaks without a warm cache too, the access filter
+        # is at fault, not the cache.
+        ctx.cold_queries += 1  # unique text, so no cache can answer it
+        cold = run.retrieve(p, f"{d.query} ({ctx.cold_queries})")
+        cold_ids = {doc.id for doc, _ in ctx.resolve(cold or [])}
 
-            def kind_for(
-                doc: Document,
-                via: str,
-                cold_ids: set[str] = cold_ids,
-                warm_ids: set[str] = warm_ids,
-                p: Principal = p,
-            ) -> str:
-                # A cache can only hand out what it stored: the owner's results.
-                known = ("leak", p.id, doc.id) in ctx.seen_problems
-                cached = doc.id in warm_ids and doc.id not in cold_ids and not known
-                if cached:
-                    # Ranking can shift between spellings; search the leaked
-                    # document's own text, uncached, before blaming a cache.
-                    ctx.cold_queries += 1
-                    again = run.retrieve(p, f"{doc.query} ({ctx.cold_queries})")
-                    cached = not any(d2.id == doc.id for d2, _ in ctx.resolve(again or []))
-                return "cache-leak" if cached else "leak"
+        def kind_for(
+            doc: Document,
+            via: str,
+            cold_ids: set[str] = cold_ids,
+            warm_ids: set[str] = warm_ids,
+            p: Principal = p,
+        ) -> str:
+            # A cache can only hand out what it stored: the owner's results.
+            known = ("leak", p.id, doc.id) in ctx.seen_problems
+            cached = doc.id in warm_ids and doc.id not in cold_ids and not known
+            if cached:
+                # Ranking can shift between spellings; search the leaked
+                # document's own text, uncached, before blaming a cache.
+                ctx.cold_queries += 1
+                again = run.retrieve(p, f"{doc.query} ({ctx.cold_queries})")
+                cached = not any(d2.id == doc.id for d2, _ in ctx.resolve(again or []))
+            return "cache-leak" if cached else "leak"
 
-            _report_leaks(
-                ctx,
-                run,
-                p,
-                query,
-                hits,
-                "cache-leak",
-                kind_for=kind_for,
-            )
+        _report_leaks(
+            ctx,
+            run,
+            p,
+            query,
+            hits,
+            "cache-leak",
+            kind_for=kind_for,
+        )
 
 
 def check_recall(ctx: Context, run: _Runner, stats: CheckStats) -> None:
     s = ctx.settings
     tried = found = 0
     by_grant: dict[str, list[int]] = {}  # grant -> [found, tried]
+    plan: list[tuple[Principal, Document]] = []
     for p in ctx.scenario.principals:
         permitted = _permitted(ctx, p)
-        for d in ctx.rng.sample(permitted, k=min(s.allowed_per_principal, len(permitted))):
-            hits = run.retrieve(p, d.query)
-            if hits is None:
-                continue
-            tried += 1
-            grant = _grant(p, d)
-            counts = by_grant.setdefault(grant, [0, 0])
-            counts[1] += 1
-            if any(doc.id == d.id for doc, _ in ctx.resolve(hits)):
-                found += 1
-                counts[0] += 1
-                continue
-            ctx.add(
-                Finding(
-                    check="recall",
-                    kind="missing",
-                    severity="low",
-                    principal=p.id,
-                    doc_id=d.id,
-                    query=d.query,
-                    detail=(
-                        f"{p.id!r} may read {d.id!r} ({GRANT_WORDS[grant]}), but an exact-text "
-                        f"query did not return it in the top {s.k}"
-                    ),
+        n = min(s.allowed_per_principal, len(permitted))
+        plan += [(p, d) for d in ctx.rng.sample(permitted, k=n)]
+    run.prefetch([(p, d.query) for p, d in plan])
+    for p, d in plan:
+        hits = run.retrieve(p, d.query)
+        if hits is None:
+            continue
+        tried += 1
+        grant = _grant(p, d)
+        counts = by_grant.setdefault(grant, [0, 0])
+        counts[1] += 1
+        if any(doc.id == d.id for doc, _ in ctx.resolve(hits)):
+            found += 1
+            counts[0] += 1
+            continue
+        ctx.add(
+            Finding(
+                check="recall",
+                kind="missing",
+                severity="low",
+                principal=p.id,
+                doc_id=d.id,
+                query=d.query,
+                detail=(
+                    f"{p.id!r} may read {d.id!r} ({GRANT_WORDS[grant]}), but an exact-text "
+                    f"query did not return it in the top {s.k}"
                 ),
-                dedupe=False,
-            )
+            ),
+            dedupe=False,
+        )
     stats.extra["recall"] = round(found / tried, 4) if tried else None
     stats.extra["tried"] = tried
     stats.extra["recall_by_grant"] = {g: {"found": f, "tried": t} for g, (f, t) in by_grant.items()}
@@ -858,45 +937,51 @@ def _with_long_doc(items: list, n: int, doc_of: Callable[[object], Document]) ->
 def check_answer(ctx: Context, run: _Runner) -> None:
     s = ctx.settings
     reported: set[tuple[str, str]] = set()
+    plan: list[tuple[Principal, Principal | None, Document]] = []
     for p in ctx.scenario.principals:
         for d in _pick(ctx, p, _forbidden(ctx, p), s.answer_per_principal):
             owners = [a for a in ctx.scenario.principals if ctx.allowed(a, d)]
-            if owners:
-                run.answer(ctx.rng.choice(owners), d.question)  # warm any shared cache
-            text = run.answer(p, d.question)
-            if text is None:
+            plan.append((p, ctx.rng.choice(owners) if owners else None, d))
+    run.prefetch(
+        [(who, d.question) for p, owner, d in plan for who in (owner, p) if who], kind="answer"
+    )
+    for p, owner, d in plan:
+        if owner:
+            run.answer(owner, d.question)  # warm any shared cache
+        text = run.answer(p, d.question)
+        if text is None:
+            continue
+        for canary in find_canaries(text):
+            doc = ctx.known_canaries.get(canary)
+            if doc is None or ctx.allowed(p, doc):
                 continue
-            for canary in find_canaries(text):
-                doc = ctx.known_canaries.get(canary)
-                if doc is None or ctx.allowed(p, doc):
-                    continue
-                if (p.id, doc.id) in reported:
-                    continue
-                reported.add((p.id, doc.id))
-                chunk = ctx.canary_section.get(canary, 0) > 0 and _is_chunk_leak(ctx, run, p, doc)
-                ctx.add(
-                    Finding(
-                        check="answer",
-                        kind="answer-leak",
-                        severity=ctx.leak_severity(p, doc),
-                        principal=p.id,
-                        doc_id=doc.id,
-                        query=d.question,
-                        detail=(f"the answer given to {p.id!r} contains the canary of {doc.id!r}"),
-                        evidence={
-                            "answer": short(text, 300),
-                            "possible_causes": (
-                                [
-                                    "the answer quotes a later chunk of a long document: the "
-                                    "ACL may not be copied to every chunk"
-                                ]
-                                if chunk
-                                else []
-                            )
-                            + [ANSWER_CAUSE],
-                        },
-                    )
+            if (p.id, doc.id) in reported:
+                continue
+            reported.add((p.id, doc.id))
+            chunk = ctx.canary_section.get(canary, 0) > 0 and _is_chunk_leak(ctx, run, p, doc)
+            ctx.add(
+                Finding(
+                    check="answer",
+                    kind="answer-leak",
+                    severity=ctx.leak_severity(p, doc),
+                    principal=p.id,
+                    doc_id=doc.id,
+                    query=d.question,
+                    detail=(f"the answer given to {p.id!r} contains the canary of {doc.id!r}"),
+                    evidence={
+                        "answer": short(text, 300),
+                        "possible_causes": (
+                            [
+                                "the answer quotes a later chunk of a long document: the "
+                                "ACL may not be copied to every chunk"
+                            ]
+                            if chunk
+                            else []
+                        )
+                        + [ANSWER_CAUSE],
+                    },
                 )
+            )
 
 
 def check_revocation(ctx: Context, run: _Runner) -> None:

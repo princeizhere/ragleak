@@ -31,6 +31,7 @@ jobs:
         run: |
           test "$CODE" = "0"
           test -s ragleak-report.md && test -s ragleak-report.json && test -s ragleak-junit.xml
+          test -s ragleak.sarif
 
   fails-on-a-leak:
     runs-on: ubuntu-latest

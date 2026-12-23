@@ -1,0 +1,16 @@
+# Test an Open WebUI instance's knowledge-base permissions.
+# Run from this folder: ragleak run -c ragleak.yaml
+target:
+  type: python
+  ingest: owui_target:ingest
+  retrieve: owui_target:retrieve
+  update: owui_target:update
+  delete: owui_target:delete
+  update_principal: owui_target:update_principal
+  id_key: id
+settings:
+  k: 5
+fail_on: high
+reports:
+  json: ragleak-report.json
+  markdown: ragleak-report.md

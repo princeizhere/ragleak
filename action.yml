@@ -37,6 +37,9 @@ outputs:
   report-junit:
     description: Path of the JUnit XML report
     value: ragleak-junit.xml
+  report-sarif:
+    description: Path of the SARIF report, for github/codeql-action/upload-sarif (ragleak 0.3.0 or later)
+    value: ragleak.sarif
 runs:
   using: composite
   steps:
@@ -66,6 +69,7 @@ runs:
       run: |
         args=(run -c "$RAGLEAK_CONFIG" --markdown ragleak-report.md
               --json ragleak-report.json --junit ragleak-junit.xml)
+        if ragleak run --help | grep -q -- --sarif; then args+=(--sarif ragleak.sarif); fi
         if [ -n "$RAGLEAK_FAIL_ON" ]; then args+=(--fail-on "$RAGLEAK_FAIL_ON"); fi
         # shellcheck disable=SC2206
         extra=($RAGLEAK_ARGS)

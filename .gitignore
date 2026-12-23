@@ -7,4 +7,5 @@ dist/
 build/
 ragleak-report.*
 ragleak-junit.xml
+ragleak.sarif
 scenario.json
