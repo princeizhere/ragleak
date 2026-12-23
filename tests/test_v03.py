@@ -275,7 +275,8 @@ def test_workers_stop_early_when_the_target_is_down():
 
     result = run(PythonTarget(retrieve), generate(seed=1), settings=Settings(workers=4))
     assert "every query failed" in result.problems[0]
-    assert len(calls) < 60
+    # At most 23 in parallel, then 20 failures with 21 probes between them.
+    assert len(calls) <= 64
 
 
 def test_rejected_probes_do_not_turn_workers_off():
