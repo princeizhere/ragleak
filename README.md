@@ -57,6 +57,22 @@ Possible causes
 FAIL: 212 critical, 51 high
 ```
 
+## Results on real apps
+
+Run in December 2026 against local containers:
+
+| App | Result |
+|---|---|
+| Open WebUI 0.8.12 | FAIL: 723 critical, 285 high, 3 low |
+| Open WebUI 0.14.3 | PASS (961 queries, recall 100%) |
+| AnythingLLM 1.21.0 | PASS (306 queries, recall 100%; a smaller scenario of 6 users and 12 documents) |
+
+The Open WebUI failure is [CVE-2026-45398](https://github.com/open-webui/open-webui/security/advisories/GHSA-4g37-7p2c-38r9), which other people found and reported and which is already fixed (the advisory lists 0.9.5). The knowledge base API refused users without access, but the retrieval endpoint did not check, so a logged-in user who knew a private knowledge base's id could read its contents. A test of the knowledge base API alone would have missed it.
+
+The AnythingLLM pass has a control: with every workspace shared with everyone on purpose, ragleak reports 107 leaks.
+
+Both apps needed a Python adapter to create users and share documents. The adapters, commands and limits of each run are in [examples/open_webui](https://github.com/princeizhere/ragleak/tree/main/examples/open_webui) and [examples/anythingllm](https://github.com/princeizhere/ragleak/tree/main/examples/anythingllm). No LLM was connected to Open WebUI, so the `answer` check did not run there.
+
 ## What it catches
 
 Each of these is a switchable bug in the demo app, and each is caught by its own check run alone.
@@ -98,9 +114,16 @@ def test_no_permission_leaks():
 **From the command line**, with a config file:
 
 ```bash
-ragleak init        # writes ragleak.yaml; point it at your code or your HTTP API
+ragleak init --target http    # writes ragleak.yaml; edit it to match your app
 ragleak run
 ```
+
+| `--target` | For |
+|---|---|
+| `python` (default) | your own search and ingest functions |
+| `http` | a running service |
+| `http-login` | a service where each user logs in first |
+| `qdrant`, `chroma`, `pgvector` | the database's own filtering |
 
 **In GitHub Actions**:
 
@@ -119,8 +142,9 @@ Exit codes: `0` pass, `1` findings at or above `fail_on` (default `high`) or an 
 
 ## Contents
 
+- [Results on real apps](#results-on-real-apps) and [what it catches](#what-it-catches)
 - [How it works](#how-it-works)
-- [Connect your system](#connect-your-system): Python, pytest, HTTP, vector stores, custom rules
+- [Connect your system](#connect-your-system): Python, pytest, HTTP (with logins and file uploads), adapters, vector stores, custom rules
 - [Configuration](#configuration) and [baselines](#baselines)
 - [CI](#ci)
 - [Metadata filters across vector stores](#metadata-filters-ragleak-filters)
@@ -290,9 +314,9 @@ If documents go in through a file upload, use `files` instead of `body`. `save` 
 
 If your system needs real accounts, write the scenario to a file with `ragleak scenario -o scenario.json`. Create those users, documents and tokens in your system (put tokens in each principal's `attrs`), then set `scenario: {file: scenario.json}` and `ingest: false`.
 
-### Real apps
+### Apps that need an adapter
 
-Most products need more than one request to add a user or share a folder, so they take a short Python adapter. Two are included: [Open WebUI](https://github.com/princeizhere/ragleak/tree/main/examples/open_webui) and [AnythingLLM](https://github.com/princeizhere/ragleak/tree/main/examples/anythingllm).
+If your app needs several requests to add a user or share a folder, the HTTP target is not enough; write a Python adapter. Start from the [Open WebUI](https://github.com/princeizhere/ragleak/tree/main/examples/open_webui) or [AnythingLLM](https://github.com/princeizhere/ragleak/tree/main/examples/anythingllm) one.
 
 ### Qdrant, Chroma and pgvector
 
@@ -370,7 +394,7 @@ Add the GitHub Action to a workflow that starts your test environment:
     # extra-args: --baseline ragleak-baseline.json
 ```
 
-It writes a Markdown summary to the job page, plus `ragleak-report.json` and `ragleak-junit.xml` for artifacts and test reporters. The `exit-code` output tells findings (1) from a setup error (2). In any other CI, call `ragleak run --junit ragleak-junit.xml`.
+It writes a Markdown summary to the job page, plus `ragleak-report.json`, `ragleak-junit.xml` and `ragleak.sarif` for artifacts, test reporters and code scanning. The `exit-code` output tells findings (1) from a setup error (2). In any other CI, call `ragleak run --junit ragleak-junit.xml`.
 
 To see findings under the repository's Security tab, upload the SARIF report (ragleak 0.3.0 or later). The job needs `permissions: {security-events: write, contents: read}`:
 
