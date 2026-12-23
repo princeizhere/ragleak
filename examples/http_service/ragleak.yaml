@@ -1,0 +1,23 @@
+target:
+  type: http
+  ingest:                       # load ragleak's test users and documents
+    url: http://127.0.0.1:8765/admin/load
+    body: {documents: "{docs}", users: "{principals}"}
+  search:
+    url: http://127.0.0.1:8765/search
+    headers: {X-User-Id: "{principal.id}"}
+    body: {query: "{query}", top_k: "{k}"}
+    results: results
+    id_field: id
+    text_field: text
+  answer:
+    url: http://127.0.0.1:8765/chat
+    headers: {X-User-Id: "{principal.id}"}
+    body: {message: "{question}"}
+    answer_field: answer
+
+scenario:
+  generate: {tenants: 3, users_per_tenant: 3, docs_per_tenant: 10, seed: 3}
+
+checks: [isolation, cache, recall, answer]
+fail_on: high

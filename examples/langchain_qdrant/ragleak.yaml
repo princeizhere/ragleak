@@ -1,0 +1,15 @@
+target:
+  type: python
+  retrieve: app:retrieve
+  ingest: app:ingest
+  id_key: doc_id          # results carry the id in metadata["doc_id"]
+
+scenario:
+  generate: {tenants: 3, users_per_tenant: 4, docs_per_tenant: 12, seed: 7}
+
+checks: [isolation, cache, recall]
+settings: {k: 5}
+fail_on: high
+reports:
+  markdown: ragleak-report.md
+  junit: ragleak-junit.xml

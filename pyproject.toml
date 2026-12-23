@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ragleak"
+version = "0.1.0"
+description = "Test RAG and vector-search systems for permission leaks, stale access and broken metadata filters."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "Prince Kumar" }]
+keywords = ["rag", "vector-search", "security", "access-control", "multi-tenancy", "llm", "testing"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Topic :: Security",
+  "Topic :: Software Development :: Testing",
+  "Programming Language :: Python :: 3",
+]
+dependencies = ["pyyaml>=6.0"]
+
+[project.optional-dependencies]
+qdrant = ["qdrant-client>=1.12"]
+langchain = ["langchain-core>=0.3"]
+llamaindex = ["llama-index-core>=0.12"]
+dev = ["pytest>=8", "ruff>=0.6", "qdrant-client>=1.12"]
+
+[project.scripts]
+ragleak = "ragleak.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/princeizhere/ragleak"
+Issues = "https://github.com/princeizhere/ragleak/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ragleak"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

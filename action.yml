@@ -1,0 +1,31 @@
+name: ragleak
+description: Test a RAG or vector-search system for permission leaks, stale access and leaking answers.
+branding:
+  icon: shield
+  color: red
+inputs:
+  config:
+    description: Path to ragleak.yaml
+    default: ragleak.yaml
+  fail-on:
+    description: Fail at or above this severity (info, low, medium, high, critical, never)
+    default: high
+  version:
+    description: ragleak version to install (empty for the latest)
+    default: ""
+  extra-args:
+    description: More arguments for `ragleak run`
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: pip install "ragleak${{ inputs.version && format('=={0}', inputs.version) || '' }}"
+    - shell: bash
+      run: >
+        ragleak run -c "${{ inputs.config }}" --fail-on "${{ inputs.fail-on }}"
+        --markdown ragleak-report.md --junit ragleak-junit.xml ${{ inputs.extra-args }}
+    - if: always()
+      shell: bash
+      run: |
+        if [ -f ragleak-report.md ]; then cat ragleak-report.md >> "$GITHUB_STEP_SUMMARY"; fi
