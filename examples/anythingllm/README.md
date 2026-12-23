@@ -25,7 +25,7 @@ docker run -d --name allm -p 127.0.0.1:3001:3001 --cap-add SYS_ADMIN \
 Wait until `curl localhost:3001/api/ping` answers, then:
 
 ```bash
-pip install "git+https://github.com/princeizhere/ragleak"   # or ragleak 0.3.0 and later from PyPI
+pip install "ragleak>=0.3"
 ragleak run -c ragleak.yaml
 ```
 

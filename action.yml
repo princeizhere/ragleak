@@ -13,7 +13,7 @@ inputs:
       Empty uses fail_on from the config file (default high).
     default: ""
   version:
-    description: ragleak version to install, e.g. 0.2.1 (empty for the latest)
+    description: ragleak version to install, e.g. 0.3.0 (empty for the latest)
     default: ""
   extras:
     description: Optional extras to install with ragleak, e.g. "qdrant" or "qdrant,chroma"

@@ -1,6 +1,6 @@
 """ragleak: test RAG and vector-search systems for permission leaks."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from .api import LeakError, assert_no_leaks, check  # noqa: E402
 from .checks import Settings  # noqa: E402
