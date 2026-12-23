@@ -48,6 +48,8 @@ class Result:
     problems: list[str] = field(default_factory=list)
     # Findings accepted by a baseline file; they do not fail the run.
     baselined: list[Finding] = field(default_factory=list)
+    # The config file of the run; SARIF findings point at it.
+    config: str | None = None
 
     def counts(self) -> Counter:
         return Counter(f.severity for f in self.findings)
@@ -88,15 +90,16 @@ def run(
     scenario = copy.deepcopy(scenario)
     summary = scenario.summary()
     try:
-        if ingest:
-            if progress:
-                progress(f"ingesting {len(scenario.docs)} documents")
-            try:
+        try:
+            target.connect(scenario)
+            if ingest:
+                if progress:
+                    progress(f"ingesting {len(scenario.docs)} documents")
                 target.prepare(scenario)
-            except Exception as exc:  # noqa: BLE001
-                raise SetupError(
-                    f"preparing target {target.name!r} failed: {type(exc).__name__}: {exc}"
-                ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise SetupError(
+                f"preparing target {target.name!r} failed: {type(exc).__name__}: {exc}"
+            ) from exc
         ctx = Context(target, scenario, policy, settings)
         if not any(not ctx.allowed(p, d) for p in scenario.principals for d in scenario.docs):
             problems.append(

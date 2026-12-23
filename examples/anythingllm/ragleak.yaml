@@ -1,0 +1,18 @@
+# Test AnythingLLM's workspace permissions. See README.md for the setup.
+target:
+  type: python
+  ingest: allm_target:ingest
+  retrieve: allm_target:retrieve
+  answer: allm_target:answer
+  update: allm_target:update
+  delete: allm_target:delete
+  update_principal: allm_target:update_principal
+
+# Small on purpose: every search is one chat per workspace.
+scenario:
+  generate: {tenants: 2, users_per_tenant: 3, docs_per_tenant: 5, long_docs: 1, adversarial: false, seed: 1}
+settings: {k: 5, workers: 4}
+fail_on: high
+reports:
+  json: ragleak-report.json
+  markdown: ragleak-report.md

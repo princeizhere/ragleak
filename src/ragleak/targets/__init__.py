@@ -53,7 +53,14 @@ def build_target(cfg: dict[str, Any]) -> Target:
 
         _check_keys(kind, cfg, ChromaTarget)
         return ChromaTarget(**cfg)
-    raise ValueError(f"unknown target type {kind!r} (use python, http, qdrant, chroma or memory)")
+    if kind == "pgvector":
+        from .pgvector_target import PgvectorTarget
+
+        _check_keys(kind, cfg, PgvectorTarget)
+        return PgvectorTarget(**cfg)
+    raise ValueError(
+        f"unknown target type {kind!r} (use python, http, qdrant, chroma, pgvector or memory)"
+    )
 
 
 def _check_keys(kind: str, cfg: dict[str, Any], known: Any) -> None:

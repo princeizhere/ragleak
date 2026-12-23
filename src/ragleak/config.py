@@ -20,6 +20,7 @@ Example::
       json: ragleak-report.json
       markdown: ragleak-report.md
       junit: ragleak-junit.xml
+      sarif: ragleak.sarif     # GitHub code scanning
 """
 
 from __future__ import annotations
@@ -85,6 +86,78 @@ reports:
 """
 
 
+_HTTP = """\
+target:
+  type: http
+{login}  # How ragleak loads its test documents. Remove it (and set `ingest: false` at the
+  # bottom) if you load them yourself from `ragleak scenario -o scenario.json`.
+  ingest:
+    url: http://localhost:8000/admin/load      # TODO
+    body: {{documents: "{{docs}}", users: "{{principals}}"}}
+  search:
+    url: http://localhost:8000/search          # TODO
+    headers: {headers}
+    body: {{query: "{{query}}", top_k: "{{k}}"}}
+    results: results          # path to the list of hits in the response
+    text_field: text
+  # answer:                   # enables the answer-leak check
+  #   url: http://localhost:8000/chat
+  #   headers: {headers}
+  #   body: {{message: "{{question}}"}}
+  #   answer_field: answer
+"""
+
+# Shorter configs for `ragleak init --target ...`.
+TARGET_TEMPLATES = {
+    "http": _HTTP.format(
+        login="", headers='{X-User-Id: "{principal.id}"}   # TODO: how you identify users'
+    ),
+    "http-login": _HTTP.format(
+        login="""\
+  # Runs once per test user, after your service knows them. These users must exist
+  # already: ragleak logs in before it loads documents.
+  login:
+    url: http://localhost:8000/login           # TODO
+    body: {username: "{principal.id}", password: "{principal.attrs.password}"}
+    token: access_token       # path to the token in the response (or cookie: true)
+""",
+        headers='{Authorization: "Bearer {principal.attrs.token}"}',
+    ),
+    "qdrant": """\
+target:
+  type: qdrant                # needs: pip install "ragleak[qdrant]"
+  # url: http://localhost:6333   # a server; without it, Qdrant runs in memory
+""",
+    "chroma": """\
+target:
+  type: chroma                # needs: pip install "ragleak[chroma]"
+  # host: localhost           # a server; without it, Chroma runs in memory
+""",
+    "pgvector": """\
+target:
+  type: pgvector              # needs: pip install "ragleak[pgvector]"
+  # Without url, the PGHOST, PGUSER, PGPASSWORD and PGDATABASE variables are used.
+  # url: postgresql://postgres:postgres@localhost:5432/postgres
+""",
+}
+
+
+def example_config(target: str = "python") -> str:
+    if target == "python":
+        return EXAMPLE_CONFIG
+    head, tail = EXAMPLE_CONFIG.split("target:\n", 1)
+    text = head + TARGET_TEMPLATES[target] + "\n" + tail[tail.index("scenario:\n") :]
+    if target == "http-login":
+        text = text.replace(
+            "scenario:\n",
+            "# Passwords come from the scenario. Run `ragleak scenario -o scenario.json`,\n"
+            "# add attrs.password to each user, then use `scenario: {file: scenario.json}`.\n"
+            "scenario:\n",
+            1,
+        )
+    return text
+
+
 class ConfigError(ValueError):
     pass
 
@@ -94,7 +167,7 @@ TOP_KEYS = (
     "baseline", "ingest", "fail_on", "reports",
 )  # fmt: skip
 SCENARIO_KEYS = ("file", "generate")
-REPORT_KEYS = ("json", "markdown", "junit")
+REPORT_KEYS = ("json", "markdown", "junit", "sarif")
 
 
 def check_keys(where: str, given: Any, known: Any) -> None:
@@ -237,8 +310,9 @@ def _parse(raw: dict[str, Any], path: Path) -> RunConfig:
                 raise ConfigError("setting 'probes' must be true or false")
         elif not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ConfigError(f"setting {key!r} must be a whole number >= 0, got {value!r}")
-    if settings_raw.get("k") == 0:
-        raise ConfigError("setting 'k' must be at least 1")
+    for key in ("k", "workers"):
+        if settings_raw.get(key) == 0:
+            raise ConfigError(f"setting {key!r} must be at least 1")
 
     fail_on = str(raw.get("fail_on", "high"))
     if fail_on not in (*SEVERITIES, "never"):

@@ -28,6 +28,11 @@ class Target(ABC):
 
     name = "target"
 
+    def connect(self, scenario: Scenario) -> None:
+        """Get ready to act as the scenario's users (log in, check settings).
+        Always called before the run, also when ragleak does not load documents."""
+        return None
+
     def prepare(self, scenario: Scenario) -> None:
         """Load the scenario. The default ingests its documents."""
         self.ingest(list(scenario.docs))

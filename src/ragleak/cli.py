@@ -17,7 +17,7 @@ from pathlib import Path
 from . import __version__
 from .baseline import apply_baseline, load_baseline, write_baseline
 from .checks import ALL_CHECKS, PolicyError, Settings
-from .config import EXAMPLE_CONFIG, ConfigError, load_config
+from .config import TARGET_TEMPLATES, ConfigError, example_config, load_config
 from .model import SEVERITIES
 from .report import to_text, write_reports
 from .runner import SetupError, run
@@ -82,6 +82,7 @@ def _add_report_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", metavar="PATH", help="write a JSON report")
     p.add_argument("--markdown", metavar="PATH", help="write a Markdown report")
     p.add_argument("--junit", metavar="PATH", help="write a JUnit XML report (for CI)")
+    p.add_argument("--sarif", metavar="PATH", help="write SARIF (for GitHub code scanning)")
     p.add_argument(
         "--fail-on",
         choices=[*SEVERITIES, "never"],
@@ -116,6 +117,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             else (f"{type(exc).__name__}: ")
         )
         return _error(f"cannot set up the target: {kind}{exc}")
+    if args.workers:
+        cfg.settings.workers = args.workers
     fail_on = args.fail_on or cfg.fail_on
     baseline = args.baseline or cfg.baseline
     accepted = None
@@ -147,7 +150,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"wrote {n} finding(s) to {args.write_baseline}", file=sys.stderr)
         apply_baseline(result, load_baseline(args.write_baseline))
     outputs = dict(cfg.reports)
-    for fmt in ("json", "markdown", "junit"):
+    result.config = args.config
+    for fmt in ("json", "markdown", "junit", "sarif"):
         if getattr(args, fmt):
             outputs[fmt] = getattr(args, fmt)
     return _finish(result, outputs, fail_on)
@@ -174,9 +178,8 @@ def cmd_demo(args: argparse.Namespace) -> int:
         checks=args.checks,
         progress=_progress(args.quiet),
     )
-    code = _finish(
-        result, {"json": args.json, "markdown": args.markdown, "junit": args.junit}, fail_on
-    )
+    outputs = {fmt: getattr(args, fmt) for fmt in ("json", "markdown", "junit", "sarif")}
+    code = _finish(result, outputs, fail_on)
     if bugs:
         print("\nBugs simulated in this demo:")
         for b in bugs:
@@ -196,7 +199,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(EXAMPLE_CONFIG)
+        path.write_text(example_config(args.target))
     except OSError as exc:
         return _error(f"cannot write {path}: {exc}")
     print(f"wrote {path}. Point 'target' at your system, then run: ragleak run -c {path}")
@@ -287,6 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--write-baseline", metavar="PATH", help="write the current findings as a baseline"
     )
+    p.add_argument(
+        "--workers", type=_positive, help="queries to send at once (default: settings.workers, 1)"
+    )
     _add_report_args(p)
     p.set_defaults(func=cmd_run)
 
@@ -329,6 +335,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="write an example ragleak.yaml")
     p.add_argument(
         "path", nargs="?", default="ragleak.yaml", help="where to write it (ragleak.yaml)"
+    )
+    p.add_argument(
+        "--target",
+        choices=["python", *TARGET_TEMPLATES],
+        default="python",
+        help="what you want to test (default: python)",
     )
     p.add_argument("--force", action="store_true", help="overwrite an existing file")
     p.set_defaults(func=cmd_init)
