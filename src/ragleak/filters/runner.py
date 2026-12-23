@@ -125,7 +125,8 @@ def run_filters(
     kinds = [k for k in POOLS if k != "bool" or any(b.bool_values for b in backends)]
     for i in range(cases):
         if progress and i and i % 50 == 0:
-            progress(f"{i}/{cases} cases, {len(groups)} problem group(s)")
+            found = len(groups) - ("_raw" in groups)
+            progress(f"{i}/{cases} cases, {found} problem group(s)")
         rng = random.Random(seed * 1_000_003 + i)
         records = make_records(rng, records_per_case, strict, kinds=kinds)
         f = make_filter(rng, records, strict, max_depth=2 if nested else 1, kinds=kinds)
@@ -226,7 +227,10 @@ def _record(groups, by_name, base_key, records, f, outcomes, strict, max_groups,
         top = counts.most_common()
         majority = None if len(top) > 1 and top[0][1] == top[1][1] else top[0][0]
         odd = tuple(sorted(n for n, a in comp.items() if a != majority))
-        kind = "crash" if any(final[n][0] == "error" for n in odd) else "disagreement"
+        crashed = tuple(n for n in odd if final[n][0] == "error")
+        kind = "crash" if crashed else "disagreement"
+        if crashed:
+            odd = crashed  # name only the backends that crashed
         key = (kind, (), coarse_signature(small_records, small_filter), _pattern(final))
     seen[raw_key] = key
     if key in groups:

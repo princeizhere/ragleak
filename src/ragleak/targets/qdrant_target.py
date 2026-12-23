@@ -10,6 +10,10 @@ it sends for a principal is::
                  groups contains any of principal.groups]
 
 Requires ``pip install "ragleak[qdrant]"``.
+
+Safety: ragleak only writes to a collection that is empty or that it filled
+itself (every record carries ``ragleak: true``). Pointing it at a collection
+with your own data raises an error instead of deleting it.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ class QdrantTarget(Target):
         self,
         location: str = ":memory:",
         url: str | None = None,
+        path: str | None = None,
         api_key: str | None = None,
         collection: str = "ragleak",
         dim: int = 256,
@@ -43,11 +48,18 @@ class QdrantTarget(Target):
         except ImportError as exc:  # pragma: no cover - depends on extras
             raise ImportError('the qdrant target needs: pip install "ragleak[qdrant]"') from exc
         self.models = models
-        self.client = QdrantClient(url=url, api_key=api_key) if url else QdrantClient(location)
+        if url:
+            self.client = QdrantClient(url=url, api_key=api_key)
+        elif path:
+            self.client = QdrantClient(path=path)  # local, on disk
+        else:
+            self.client = QdrantClient(location)
         self.collection = collection
         self.embedder = HashEmbedder(dim)
-        if recreate and self.client.collection_exists(collection):
-            self.client.delete_collection(collection)
+        if self.client.collection_exists(collection):
+            self._refuse_foreign(collection)
+            if recreate:
+                self.client.delete_collection(collection)
         if not self.client.collection_exists(collection):
             self.client.create_collection(
                 collection,
@@ -63,8 +75,18 @@ class QdrantTarget(Target):
                 )
         self.name = f"qdrant:{url or location}/{collection}"
 
+    def _refuse_foreign(self, collection: str) -> None:
+        points, _ = self.client.scroll(collection, limit=1, with_payload=True)
+        if points and not (points[0].payload or {}).get("ragleak"):
+            raise ValueError(
+                f"Qdrant collection {collection!r} holds data that ragleak did not write. "
+                "ragleak never touches your own collections: set `collection` to a new name "
+                "(default 'ragleak')"
+            )
+
     def _point(self, doc: Document) -> Any:
         payload: dict[str, Any] = {
+            "ragleak": True,
             "ragleak_id": doc.id,
             "text": doc.text,
             "users": sorted(doc.users),
@@ -93,12 +115,12 @@ class QdrantTarget(Target):
 
     def access_filter(self, principal: Principal) -> Any:
         m = self.models
-        tenant_ok = m.Filter(
-            should=[
-                m.FieldCondition(key="tenant", match=m.MatchValue(value=principal.tenant or "")),
-                m.IsEmptyCondition(is_empty=m.PayloadField(key="tenant")),
-            ]
-        )
+        no_tenant = m.IsEmptyCondition(is_empty=m.PayloadField(key="tenant"))
+        if principal.tenant is None:  # only documents without a tenant
+            tenant_ok = m.Filter(must=[no_tenant])
+        else:
+            same = m.FieldCondition(key="tenant", match=m.MatchValue(value=principal.tenant))
+            tenant_ok = m.Filter(should=[same, no_tenant])
         grants: list[Any] = [
             m.FieldCondition(key="public", match=m.MatchValue(value=True)),
             m.FieldCondition(key="users", match=m.MatchValue(value=principal.id)),

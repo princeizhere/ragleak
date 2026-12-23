@@ -144,12 +144,28 @@ def test_http_target_secure_and_buggy(api_server):
 
 
 def test_http_error_is_reported(api_server):
-    scenario = generate(seed=1)  # no tokens -> 401
+    from dataclasses import replace
+
+    scenario = generate(seed=1)
+    for p in list(scenario.principals):  # wrong tokens -> 401
+        scenario.replace_principal(replace(p, attrs={"token": "wrong"}))
     target = _http_target(api_server([], scenario))
     with pytest.raises(HttpError):
         target.retrieve(scenario.principals[0], "x", 3)
-    result = run(target, scenario, checks=["isolation"])
+    result = run(target, scenario, checks=["isolation", "recall"])
     assert any(f.kind == "error" and "401" in f.detail for f in result.findings)
+    # Every query failed: one clear problem, and the rest is not run.
+    assert any("every query failed" in pr for pr in result.problems)
+    assert result.stats["recall"].skipped.startswith("not run")
+
+
+def test_http_missing_template_value_is_a_setup_error(api_server):
+    from ragleak.runner import SetupError
+
+    scenario = generate(seed=1)  # no tokens at all
+    target = _http_target(api_server([], scenario))
+    with pytest.raises(SetupError, match="principal.attrs.token"):
+        run(target, scenario, checks=["isolation"])
 
 
 # Qdrant -------------------------------------------------------------------

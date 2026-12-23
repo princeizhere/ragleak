@@ -14,8 +14,23 @@ def import_object(spec: str) -> Any:
     if ":" not in spec:
         raise ValueError(f"expected 'module:attribute', got {spec!r}")
     module_name, attr_path = spec.split(":", 1)
-    obj: Any = importlib.import_module(module_name)
+    try:
+        obj: Any = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name and (module_name == exc.name or module_name.startswith(exc.name + ".")):
+            raise ImportError(
+                f"cannot import {module_name!r}: no such module (ragleak looks in the config "
+                "file's folder, the current directory and PYTHONPATH)"
+            ) from exc
+        raise ImportError(
+            f"importing {module_name!r} failed: it needs the module {exc.name!r}, which is not "
+            "installed"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - the user's module raised on import
+        raise ImportError(f"importing {module_name!r} raised {type(exc).__name__}: {exc}") from exc
     for part in attr_path.split("."):
+        if not hasattr(obj, part):
+            raise ImportError(f"{module_name!r} has no attribute {attr_path!r}")
         obj = getattr(obj, part)
     return obj
 

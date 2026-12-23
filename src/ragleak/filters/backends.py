@@ -438,5 +438,26 @@ def make_backends(names: list[str], **options: Any) -> list[Backend]:
                 warnings.simplefilter("ignore")
                 out.append(BACKENDS[name](options))
         except ImportError as exc:
-            raise ImportError(f"{name} needs an extra package: {exc.name or exc}") from exc
+            module = (exc.name or "").split(".")
+            pip = PIP_NAMES.get(".".join(module[:3])) or PIP_NAMES.get(module[0]) or exc.name
+            raise ImportError(
+                f"{name} needs a package that is not installed: pip install {pip}"
+            ) from exc
     return out
+
+
+# Python module -> pip package, for install hints.
+PIP_NAMES = {
+    "llama_index.core": "llama-index-core",
+    "llama_index.vector_stores.chroma": "llama-index-vector-stores-chroma",
+    "llama_index.vector_stores.qdrant": "llama-index-vector-stores-qdrant",
+    "llama_index.vector_stores.postgres": "llama-index-vector-stores-postgres",
+    "llama_index": "llama-index-core",
+    "chromadb": "chromadb",
+    "qdrant_client": "qdrant-client",
+    "langchain_core": "langchain-core",
+    "langchain_chroma": "langchain-chroma",
+    "langchain_postgres": "langchain-postgres",
+    "sqlalchemy": "sqlalchemy",
+    "psycopg": "'psycopg[binary]'",
+}

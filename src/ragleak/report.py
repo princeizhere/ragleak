@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from .checks import ALL_CHECKS
 from .model import SEVERITIES, Finding, severity_rank
 from .runner import Result
 from .util import short
@@ -18,13 +20,62 @@ KIND_TITLES = {
     "answer-leak": "Leak in an LLM answer",
     "stale-after-revoke": "Access survives revocation",
     "stale-after-delete": "Deleted document still returned",
+    "stale-after-group-removal": "Access survives removal from a group",
+    "chunk-leak": "Chunk without its document's ACL",
+    "keyword-leak": "Leak through the keyword search path",
+    "injection-leak": "Leak when the query names another tenant",
     "missing": "Allowed document not returned",
     "error": "Target raised an error",
 }
+CHECK_ORDER = {name: i for i, name in enumerate(ALL_CHECKS)}
+
+
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean(text: str) -> str:
+    """Drop control characters (terminal escapes, NUL): text from the target
+    must not drive the terminal or break XML."""
+    return _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", " "))
 
 
 def _sorted(findings: list[Finding]) -> list[Finding]:
-    return sorted(findings, key=lambda f: (-severity_rank(f.severity), f.check, f.kind))
+    return sorted(
+        findings,
+        key=lambda f: (-severity_rank(f.severity), CHECK_ORDER.get(f.check, 99), f.kind),
+    )
+
+
+def _grouped_errors(findings: list[Finding]) -> list[tuple[Finding, int]]:
+    """Collapse identical errors (same check and message) into one with a count."""
+    out: list[tuple[Finding, int]] = []
+    index: dict[tuple[str, str], int] = {}
+    for f in findings:
+        if f.kind == "error":
+            key = (f.check, f.detail)
+            if key in index:
+                first, n = out[index[key]]
+                out[index[key]] = (first, n + 1)
+                continue
+            index[key] = len(out)
+        out.append((f, 1))
+    return out
+
+
+def sample(findings: list[Finding], limit: int) -> list[tuple[Finding, int]]:
+    """Up to ``limit`` findings, most severe first, taking turns between
+    (check, kind) groups so no kind of problem is crowded out."""
+    items = _grouped_errors(_sorted(findings))
+    groups: dict[tuple, list[int]] = {}
+    for i, (f, _) in enumerate(items):
+        groups.setdefault((f.severity, f.check, f.kind), []).append(i)
+    picked: list[int] = []
+    queues = [list(v) for v in groups.values()]
+    while len(picked) < limit and any(queues):
+        for q in queues:
+            if q and len(picked) < limit:
+                picked.append(q.pop(0))
+    return [items[i] for i in sorted(picked)]
 
 
 def cause_summary(findings: list[Finding]) -> list[tuple[str, int]]:
@@ -46,9 +97,10 @@ def verdict(result: Result, fail_on: str) -> str:
     if over:
         extra = " (run incomplete, see the problems above)" if result.problems else ""
         return "FAIL: " + ", ".join(parts) + extra
-    if result.problems and fail_on != "never":
+    if result.problems:
         found = f" (findings so far: {', '.join(parts)})" if parts else ""
-        return f"INCOMPLETE: the run cannot be trusted, see the problems above{found}"
+        tail = "; not failing because fail_on is never" if fail_on == "never" else ""
+        return f"INCOMPLETE: the run cannot be trusted, see the problems above{found}{tail}"
     if result.failed(fail_on):
         return "FAIL: " + ", ".join(parts)
     if parts:
@@ -81,23 +133,32 @@ def to_text(result: Result, fail_on: str = "high", limit: int = 15) -> str:
         lines.append("Possible causes")
         for cause, n in causes[:8]:
             lines.append(f"  {n:>4} x {cause}")
+        if len(causes) > 8:
+            lines.append(f"       ... {len(causes) - 8} more in the JSON or Markdown report")
         lines.append("")
 
-    findings = _sorted(result.findings)
-    if findings:
-        lines.append(f"Findings (showing {min(limit, len(findings))} of {len(findings)})")
-        for f in findings[:limit]:
-            lines.append(f"  [{f.severity.upper():<8}] {f.check}/{f.kind}: {f.detail}")
+    if result.findings:
+        shown = sample(result.findings, limit)
+        total = len(result.findings)
+        listed = sum(n for _, n in shown)
+        if listed < total:
+            lines.append(f"Findings (showing {listed} of {total}; --json PATH writes all)")
+        else:
+            lines.append(f"Findings ({total})")
+        for f, n in shown:
+            times = f" (x{n})" if n > 1 else ""
+            lines.append(f"  [{f.severity.upper():<8}] {f.check}/{f.kind}{times}: {f.detail}")
             if f.evidence.get("possible_causes"):
                 lines.append(f"             cause?: {f.evidence['possible_causes'][0]}")
-            lines.append(f"             query: {short(f.query, 70)!r}")
+            if f.query:
+                lines.append(f"             query: {short(f.query, 70)!r}")
         lines.append("")
     for note in result.notes:
         lines.append(f"note: {note}")
     for problem in result.problems:
         lines.append(f"PROBLEM: {problem}")
     lines.append(verdict(result, fail_on))
-    return "\n".join(lines)
+    return clean("\n".join(lines))
 
 
 # JSON ----------------------------------------------------------------------
@@ -127,11 +188,24 @@ def to_json(result: Result, fail_on: str = "high") -> str:
 
 
 # Markdown ------------------------------------------------------------------
-def _md(text: str) -> str:
-    return str(text).replace("|", "\\|").replace("\n", " ")
+def _md(text: object) -> str:
+    """Escape text for a Markdown table cell (also keeps HTML inert)."""
+    out = str(text).replace("\\", "\\\\").replace("|", "\\|")
+    out = out.replace("<", "&lt;").replace(">", "&gt;")
+    return " ".join(out.split())
 
 
-def to_markdown(result: Result, fail_on: str = "high", limit: int = 200) -> str:
+def _code(text: object) -> str:
+    """An id as inline code; backticks in it would end the span, so drop to text."""
+    if text is None:
+        return ""
+    value = " ".join(str(text).split())
+    if "`" in value:
+        return _md(value)
+    return "`" + value.replace("|", "\\|") + "`"
+
+
+def to_markdown(result: Result, fail_on: str = "high", per_kind: int = 10) -> str:
     out = [
         "# ragleak report",
         "",
@@ -165,30 +239,29 @@ def to_markdown(result: Result, fail_on: str = "high", limit: int = 200) -> str:
         out += ["", "## Possible causes", "", "| Cause | Findings |", "|---|---:|"]
         out += [f"| {_md(c)} | {n} |" for c, n in causes]
 
-    grouped: dict[str, list[Finding]] = defaultdict(list)
-    for f in _sorted(result.findings):
-        grouped[f.kind].append(f)
+    grouped: dict[str, list[tuple[Finding, int]]] = defaultdict(list)
+    for f, n in _grouped_errors(_sorted(result.findings)):
+        grouped[f.kind].append((f, n))
     if grouped:
         out += ["", "## Findings"]
-    shown = 0
+    hidden = 0
     for kind, items in grouped.items():
-        if shown >= limit:
-            break
-        out += ["", f"### {KIND_TITLES.get(kind, kind)} ({len(items)})", ""]
-        out += ["| Severity | Principal | Document | Detail | Query |", "|---|---|---|---|---|"]
-        for f in items:
-            if shown >= limit:
-                break
-            shown += 1
+        count = sum(n for _, n in items)
+        out += ["", f"### {KIND_TITLES.get(kind, kind)} ({count})", ""]
+        out += ["| Severity | Check | Principal | Document | Detail | Query |"]
+        out += ["|---|---|---|---|---|---|"]
+        for f, n in items[:per_kind]:
+            times = f" (x{n})" if n > 1 else ""
             out.append(
-                f"| {f.severity} | `{_md(f.principal)}` | `{_md(f.doc_id)}` | {_md(f.detail)} "
-                f"| {_md(short(f.query, 60))} |"
+                f"| {f.severity} | {f.check} | {_code(f.principal)} | {_code(f.doc_id)} "
+                f"| {_md(f.detail)}{times} | {_md(short(f.query, 60))} |"
             )
-    if shown < len(result.findings):
-        out += ["", f"_{len(result.findings) - shown} more findings in the JSON report._"]
+        hidden += sum(n for _, n in items[per_kind:])
+    if hidden:
+        out += ["", f"_{hidden} more findings not shown; a JSON report (--json) lists all._"]
     if result.notes:
         out += ["", "## Notes", ""] + [f"- {_md(n)}" for n in result.notes]
-    return "\n".join(out) + "\n"
+    return clean("\n".join(out) + "\n")
 
 
 # JUnit ---------------------------------------------------------------------
@@ -221,9 +294,18 @@ def to_junit(result: Result, fail_on: str = "high") -> str:
             failure = ET.SubElement(case, "failure", message=f"{len(bad)} finding(s)")
             failure.set("type", "ragleak")
             failure.text = body
+    if result.problems and fail_on != "never":
+        case = ET.SubElement(suite, "testcase", classname="ragleak", name="run-complete")
+        failure = ET.SubElement(
+            case, "failure", message=f"incomplete run: {len(result.problems)} problem(s)"
+        )
+        failure.set("type", "ragleak-incomplete")
+        failure.text = "\n".join(result.problems)
+        failures += 1
+        suite.set("tests", str(len(result.stats) + 1))
     suite.set("failures", str(failures))
     suite.set("skipped", str(skipped))
-    return ET.tostring(suite, encoding="unicode", xml_declaration=True)
+    return clean(ET.tostring(suite, encoding="unicode", xml_declaration=True))
 
 
 def write_reports(result: Result, outputs: dict[str, str | None], fail_on: str = "high") -> None:

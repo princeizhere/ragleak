@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ragleak"
-version = "0.2.0"
+version = "0.2.1"
 description = "Test RAG and vector-search systems for permission leaks, stale access and broken metadata filters."
 readme = "README.md"
 requires-python = ">=3.10"

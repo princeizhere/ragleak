@@ -300,6 +300,14 @@ def generate(
     long_rng = random.Random(f"ragleak-long-{seed}")
     long_namer = _Namer(long_rng)
     long_namer.used_topics, long_namer.used_canaries = namer.used_topics, namer.used_canaries
+    if adversarial:
+        # A document shared with exactly the users a comma-joined id names
+        # ("u01,u02"): an ACL stored as joined text and compared by equality
+        # hands it to that principal.
+        joined = next((p.id.split(",") for p in principals if "," in p.id), None)
+        if joined and all(u in {p.id for p in principals} for u in joined):
+            first = tenant_names[0]
+            docs.append(_make_doc(long_namer, f"{first}-pair-001", first, users=joined))
     for tenant in tenant_names:
         members = [p for p in principals if p.tenant == tenant]
         groups = BASE_GROUPS[:groups_per_tenant]

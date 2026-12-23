@@ -8,24 +8,79 @@ inputs:
     description: Path to ragleak.yaml
     default: ragleak.yaml
   fail-on:
-    description: Fail at or above this severity (info, low, medium, high, critical, never)
-    default: high
+    description: >
+      Fail at or above this severity (info, low, medium, high, critical, never).
+      Empty uses fail_on from the config file (default high).
+    default: ""
   version:
-    description: ragleak version to install (empty for the latest)
+    description: ragleak version to install, e.g. 0.2.1 (empty for the latest)
+    default: ""
+  extras:
+    description: Optional extras to install with ragleak, e.g. "qdrant" or "qdrant,chroma"
+    default: ""
+  install:
+    description: Extra pip requirements your target needs, e.g. "-r requirements.txt" or "-e ."
     default: ""
   extra-args:
-    description: More arguments for `ragleak run`
+    description: More arguments for `ragleak run`, e.g. "--baseline ragleak-baseline.json"
     default: ""
+outputs:
+  exit-code:
+    description: "ragleak's exit code: 0 pass, 1 findings or incomplete run, 2 setup error"
+    value: ${{ steps.run.outputs.exit-code }}
+  report-markdown:
+    description: Path of the Markdown report
+    value: ragleak-report.md
+  report-json:
+    description: Path of the JSON report
+    value: ragleak-report.json
+  report-junit:
+    description: Path of the JUnit XML report
+    value: ragleak-junit.xml
 runs:
   using: composite
   steps:
-    - shell: bash
-      run: pip install "ragleak${{ inputs.version && format('=={0}', inputs.version) || '' }}"
-    - shell: bash
-      run: >
-        ragleak run -c "${{ inputs.config }}" --fail-on "${{ inputs.fail-on }}"
-        --markdown ragleak-report.md --junit ragleak-junit.xml ${{ inputs.extra-args }}
-    - if: always()
+    - name: Install ragleak
+      shell: bash
+      env:
+        RAGLEAK_VERSION: ${{ inputs.version }}
+        RAGLEAK_EXTRAS: ${{ inputs.extras }}
+        RAGLEAK_INSTALL: ${{ inputs.install }}
+      run: |
+        spec="ragleak"
+        if [ -n "$RAGLEAK_EXTRAS" ]; then spec="ragleak[$RAGLEAK_EXTRAS]"; fi
+        if [ -n "$RAGLEAK_VERSION" ]; then spec="$spec==$RAGLEAK_VERSION"; fi
+        python -m pip install "$spec"
+        if [ -n "$RAGLEAK_INSTALL" ]; then
+          # Word splitting is wanted here: "-r requirements.txt" is two arguments.
+          # shellcheck disable=SC2086
+          python -m pip install $RAGLEAK_INSTALL
+        fi
+    - name: Run ragleak
+      id: run
+      shell: bash
+      env:
+        RAGLEAK_CONFIG: ${{ inputs.config }}
+        RAGLEAK_FAIL_ON: ${{ inputs.fail-on }}
+        RAGLEAK_ARGS: ${{ inputs.extra-args }}
+      run: |
+        args=(run -c "$RAGLEAK_CONFIG" --markdown ragleak-report.md
+              --json ragleak-report.json --junit ragleak-junit.xml)
+        if [ -n "$RAGLEAK_FAIL_ON" ]; then args+=(--fail-on "$RAGLEAK_FAIL_ON"); fi
+        # shellcheck disable=SC2206
+        extra=($RAGLEAK_ARGS)
+        set +e
+        ragleak "${args[@]}" "${extra[@]}"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit $code
+    - name: Job summary
+      if: always()
       shell: bash
       run: |
-        if [ -f ragleak-report.md ]; then cat ragleak-report.md >> "$GITHUB_STEP_SUMMARY"; fi
+        if [ -f ragleak-report.md ]; then
+          cat ragleak-report.md >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "ragleak wrote no report (see the step log for the error)." >> "$GITHUB_STEP_SUMMARY"
+        fi

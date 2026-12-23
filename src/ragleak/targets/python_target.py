@@ -5,6 +5,8 @@ to import ragleak::
 
     def ingest(docs: list[dict]) -> None
         # each dict: id, text, tenant, users, groups, public, canary, topic, metadata
+        # or ingest(docs, principals) to also get the test users (for apps that
+        # look up groups in their own user directory)
     def retrieve(principal: dict, query: str, k: int) -> list
         # principal: id, tenant, groups, attrs
     def update(doc: dict) -> None          # optional, enables the revocation check
@@ -20,7 +22,9 @@ LlamaIndex ``NodeWithScore`` / ``TextNode`` objects, or anything with
 
 from __future__ import annotations
 
+import inspect
 import numbers
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -68,7 +72,12 @@ def to_hit(item: Any, id_key: str | None = None) -> Hit:
         text = getattr(item, "page_content", None) or getattr(item, "text", None)
         if text is None and hasattr(item, "get_content"):
             text = item.get_content()
-        raw_id = getattr(item, "id", None) or getattr(item, "node_id", None)
+        # LlamaIndex nodes name their source document in ref_doc_id.
+        raw_id = (
+            getattr(item, "ref_doc_id", None)
+            or getattr(item, "id", None)
+            or getattr(item, "node_id", None)
+        )
         container = item
 
     doc_id = None
@@ -95,10 +104,33 @@ def to_hit(item: Any, id_key: str | None = None) -> Hit:
     )
 
 
-def _resolve(fn: Callable | str | None) -> Callable | None:
+def _resolve(fn: Callable | str | None, role: str) -> Callable | None:
     if fn is None or callable(fn):
         return fn
-    return import_object(fn)
+    if not isinstance(fn, str):
+        raise TypeError(f"target.{role} must be 'module:function', got {fn!r}")
+    try:
+        obj = import_object(fn)
+    except (ImportError, ValueError) as exc:
+        raise ImportError(f"target.{role}: {exc}") from exc
+    if not callable(obj):
+        raise TypeError(f"target.{role}: {fn!r} is not a function")
+    return obj
+
+
+def _principals_arg(fn: Callable) -> str | None:
+    """How ``ingest`` wants the principals: "keyword", "positional" or None."""
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    if any(p.name == "principals" for p in params):
+        return "keyword"
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    # A second parameter with a default (batch_size=100) is not for us.
+    if len(positional) >= 2 and positional[1].default is inspect.Parameter.empty:
+        return "positional"
+    return None
 
 
 class PythonTarget(Target):
@@ -113,27 +145,57 @@ class PythonTarget(Target):
         answer: Callable | str | None = None,
         update_principal: Callable | str | None = None,
         id_key: str | None = None,
+        id_pattern: str | None = None,
         name: str | None = None,
     ):
-        self._retrieve = _resolve(retrieve)
-        self._ingest = _resolve(ingest)
-        self._update = _resolve(update)
-        self._delete = _resolve(delete)
-        self._answer = _resolve(answer)
-        self._update_principal = _resolve(update_principal)
+        self._retrieve = _resolve(retrieve, "retrieve")
+        self._ingest = _resolve(ingest, "ingest")
+        self._update = _resolve(update, "update")
+        self._delete = _resolve(delete, "delete")
+        self._answer = _resolve(answer, "answer")
+        self._update_principal = _resolve(update_principal, "update_principal")
         self.id_key = id_key
+        try:
+            self.id_pattern = re.compile(id_pattern) if id_pattern else None
+        except re.error as exc:
+            raise ValueError(f"target.id_pattern is not a valid regex: {exc}") from exc
+        self._principals: list[dict] = []
+        self.notes: list[str] = []
         if name:
             self.name = name
         elif isinstance(retrieve, str):
             self.name = retrieve
 
+    def prepare(self, scenario) -> None:
+        self._principals = [p.to_dict() for p in scenario.principals]
+        if self._ingest is None:
+            self.notes.append(
+                "no ingest function: ragleak assumed its documents were already loaded "
+                "(set `ingest: false` to say so and silence this note)"
+            )
+        self.ingest(list(scenario.docs))
+
     def ingest(self, docs: list[Document]) -> None:
         if self._ingest:
-            self._ingest([d.to_dict() for d in docs])
+            payload = [d.to_dict() for d in docs]
+            how = _principals_arg(self._ingest)
+            if how == "keyword":
+                self._ingest(payload, principals=self._principals)
+            elif how == "positional":
+                self._ingest(payload, self._principals)
+            else:
+                self._ingest(payload)
 
     def retrieve(self, principal: Principal, query: str, k: int) -> list[Hit]:
         results = self._retrieve(principal.to_dict(), query, k) or []
-        return [to_hit(r, self.id_key) for r in results]
+        hits = [to_hit(r, self.id_key) for r in results]
+        if self.id_pattern:
+            for h in hits:
+                if h.doc_id is not None:
+                    m = self.id_pattern.search(h.doc_id)
+                    if m:
+                        h.doc_id = m.group(1) if m.groups() else m.group(0)
+        return hits
 
     def update_doc(self, doc: Document) -> None:
         if not self._update:
@@ -148,7 +210,8 @@ class PythonTarget(Target):
     def answer(self, principal: Principal, question: str) -> str:
         if not self._answer:
             raise NotImplementedError
-        return str(self._answer(principal.to_dict(), question))
+        text = self._answer(principal.to_dict(), question)
+        return "" if text is None else str(text)
 
     def update_principal(self, principal: Principal) -> None:
         if not self._update_principal:

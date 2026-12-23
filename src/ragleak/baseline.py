@@ -39,6 +39,7 @@ def write_baseline(result: Result, path: str | Path) -> int:
     entries = list(entries.values())
     entries.sort(key=lambda e: e["fingerprint"])
     data = {"tool": "ragleak", "version": VERSION, "findings": entries}
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     return len(entries)
 

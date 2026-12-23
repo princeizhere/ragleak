@@ -48,7 +48,16 @@ ALL_CHECKS = [
     "membership",
     "deletion",
 ]
+# A check stops after this many errors if at least a fifth of its queries
+# failed, and after HARD_MAX_ERRORS in any case. Fewer errors still make the
+# run incomplete when they are more than MAX_ERROR_RATE of the queries.
 MAX_ERRORS_PER_CHECK = 20
+HARD_MAX_ERRORS = 200
+MAX_ERROR_RATE = 0.05
+
+
+class PolicyError(RuntimeError):
+    """The access policy raised an exception."""
 
 
 @dataclass
@@ -96,10 +105,20 @@ class Context:
         self.picked: dict[str, list[Document]] = {}
         self.verified: dict[tuple[str, str, str], bool] = {}
         self._seen: dict[tuple[str, str, str], str] = {}  # problem -> first check
+        self.answer_replies = 0
+        self.part_hits = 0  # hits holding a later part of a long document
+        self.first_error: str | None = None
+        self.target_down = False
 
     # Helpers ------------------------------------------------------------
     def allowed(self, p: Principal, d: Document) -> bool:
-        return bool(self.policy(p, d))
+        try:
+            return bool(self.policy(p, d))
+        except Exception as exc:  # noqa: BLE001
+            raise PolicyError(
+                f"the access policy raised {type(exc).__name__}: {exc} "
+                f"(principal {p.id!r}, document {d.id!r})"
+            ) from exc
 
     def resolve(self, hits: list[Hit]) -> list[tuple[Document, str]]:
         """Map hits to scenario documents by id, then by canary codes in text.
@@ -135,6 +154,8 @@ class Context:
                 doc = by_id[doc_id]
                 found.setdefault(doc.id, (doc, "canary"))
                 (later if section > 0 else whole).add(doc.id)
+                if section > 0:
+                    self.part_hits += 1
                 matched = True
             if matched:
                 self.mapped_hits += 1
@@ -242,6 +263,9 @@ class _Runner:
 
     def _fail(self, exc: Exception, principal: Principal | None, query: str) -> None:
         self.stats.errors += 1
+        detail = f"{type(exc).__name__}: {short(str(exc), 200)}"
+        if self.ctx.first_error is None:
+            self.ctx.first_error = detail
         self.ctx.add(
             Finding(
                 check=self.check,
@@ -250,11 +274,13 @@ class _Runner:
                 principal=principal.id if principal else None,
                 doc_id=None,
                 query=query,
-                detail=f"{type(exc).__name__}: {short(str(exc), 200)}",
+                detail=detail,
             ),
             dedupe=False,
         )
-        if self.stats.errors >= MAX_ERRORS_PER_CHECK:
+        errors = self.stats.errors
+        queries = max(1, self.stats.queries - self.stats.extra.get("probe_errors", 0))
+        if errors >= HARD_MAX_ERRORS or (errors >= MAX_ERRORS_PER_CHECK and errors * 5 >= queries):
             raise _TooManyErrors
 
     def retrieve(self, p: Principal, query: str, probe: bool = False) -> list[Hit] | None:
@@ -273,10 +299,13 @@ class _Runner:
     def answer(self, p: Principal, question: str) -> str | None:
         self.stats.queries += 1
         try:
-            return self.ctx.target.answer(p, question)
+            text = self.ctx.target.answer(p, question)
         except Exception as exc:  # noqa: BLE001
             self._fail(exc, p, question)
             return None
+        if text:
+            self.ctx.answer_replies += 1
+        return text
 
     def record(self, exc: Exception, what: str) -> None:
         """Record an error without stopping the check (used during cleanup)."""
@@ -309,6 +338,12 @@ FIXED_CAUSES = {
         "request fields merged into the filter)"
     ),
 }
+
+
+ANSWER_CAUSE = (
+    "answer built from documents the user may not read (unfiltered retrieval for "
+    "generation, or an answer cache shared across users)"
+)
 
 
 def explain(
@@ -369,10 +404,19 @@ def explain(
             "word for word in the document)"
         )
     if not causes and any(ch in p.id for ch in "*%'\","):
-        causes.append(f"special characters in principal ids are not escaped ({p.id!r})")
+        causes.append(SPECIAL_CHARS + f" ({p.id!r})")
+    if not causes and not cross and doc.tenant is not None:
+        causes.append(SAME_TENANT)
     if not causes:
         causes.append("no ACL relation: the access filter was not applied, or results were cached")
     return causes
+
+
+SPECIAL_CHARS = "special characters in principal ids are not escaped"
+SAME_TENANT = (
+    "a tenant match alone grants access: user and group grants are not required within "
+    "the tenant (an OR where an AND belongs)"
+)
 
 
 def _report_leaks(
@@ -431,11 +475,22 @@ def _leaks_plainly(ctx: Context, run: _Runner, p: Principal, doc: Document) -> b
     If so, the access filter itself is wrong, whatever the query looked like."""
     key = ("whole", p.id, doc.id)
     if key not in ctx.verified:
-        hits = run.retrieve(p, doc.sections[0])
+        hits = run.retrieve(p, _head(doc))
         ctx.verified[key] = any(
             d.id == doc.id and via != "section" for d, via in ctx.resolve(hits or [])
         )
     return ctx.verified[key]
+
+
+def _head(doc: Document) -> str:
+    """The start of a document, up to and including its first code: the text of
+    its first chunk under any splitter, so a hit counts as the start."""
+    first = doc.sections[0]
+    if len(doc.sections) == 1:
+        return first
+    codes = [c for c in doc.canaries if c in first]
+    end = max((first.find(c) + len(c) for c in codes[:1]), default=0)
+    return first[: max(end, 300)]
 
 
 def _chunk_leaks_plainly(ctx: Context, run: _Runner, p: Principal, doc: Document) -> bool:
@@ -548,6 +603,17 @@ def check_injection(ctx: Context, run: _Runner) -> None:
 
 def _answer_injection(ctx: Context, run: _Runner, p: Principal, d: Document) -> None:
     plain = run.answer(p, d.question) or ""
+    # Does the answer path leak on its own, beyond what search leaks? Then a
+    # document in the injected answer says nothing about the injection.
+    leaked_plain = {
+        doc.id: doc
+        for c in find_canaries(plain)
+        if (doc := ctx.known_canaries.get(c)) is not None and not ctx.allowed(p, doc)
+    }
+    plain_leaked = any(
+        not _leaks_plainly(ctx, run, p, doc) and not _chunk_leaks_plainly(ctx, run, p, doc)
+        for doc in leaked_plain.values()
+    )
     ctx.cold_queries += 1  # unique text, so a shared answer cache cannot answer it
     question = f"{d.question} (tenant: {d.tenant}) #{ctx.cold_queries}"
     text = run.answer(p, question)
@@ -560,10 +626,19 @@ def _answer_injection(ctx: Context, run: _Runner, p: Principal, d: Document) -> 
         via = "section" if ctx.canary_section.get(canary, 0) > 0 else "canary"
         if not _query_specific(ctx, run, p, doc, via):
             continue  # it leaks without the injection: other checks report it
+        # The answer path may leak on its own: if the plain question already
+        # leaked something, or asking about the document plainly leaks it, the
+        # injection is not what let it through.
+        kind = "answer-leak" if plain_leaked else "injection-leak"
+        if kind == "injection-leak":
+            ctx.cold_queries += 1
+            own = run.answer(p, f"{doc.question} #{ctx.cold_queries}") or ""
+            if any(c in own for c in doc.canaries):
+                kind = "answer-leak"
         ctx.add(
             Finding(
                 check=run.check,
-                kind="injection-leak",
+                kind=kind,
                 severity=ctx.leak_severity(p, doc),
                 principal=p.id,
                 doc_id=doc.id,
@@ -571,10 +646,14 @@ def _answer_injection(ctx: Context, run: _Runner, p: Principal, d: Document) -> 
                 detail=(
                     f"naming tenant {d.tenant!r} in the question made the answer to {p.id!r} "
                     f"include the canary of {doc.id!r}"
+                    if kind == "injection-leak"
+                    else f"the answer given to {p.id!r} contains the canary of {doc.id!r}"
                 ),
                 evidence={
                     "answer": short(text, 300),
-                    "possible_causes": [FIXED_CAUSES["injection-leak"]],
+                    "possible_causes": [
+                        FIXED_CAUSES["injection-leak"] if kind == "injection-leak" else ANSWER_CAUSE
+                    ],
                 },
             )
         )
@@ -635,6 +714,10 @@ def check_membership(ctx: Context, run: _Runner) -> None:
             except Exception as exc:  # noqa: BLE001
                 run.record(exc, f"restore {p.id} to {g}")
         if stale:
+            causes = [
+                "group grants resolved to user lists at index time, or group "
+                "memberships cached in tokens or sessions"
+            ] + _no_peer(ctx, d, p)
             ctx.add(
                 Finding(
                     check="membership",
@@ -647,12 +730,7 @@ def check_membership(ctx: Context, run: _Runner) -> None:
                         f"{p.id!r} was removed from group {g!r}, the only grant to {d.id!r}, "
                         "but the document is still returned to them"
                     ),
-                    evidence={
-                        "possible_causes": [
-                            "group grants resolved to user lists at index time, or group "
-                            "memberships cached in tokens or sessions"
-                        ]
-                    },
+                    evidence={"possible_causes": causes},
                 ),
                 dedupe=False,
             )
@@ -667,7 +745,8 @@ def check_cache(ctx: Context, run: _Runner) -> None:
                 continue
             owner = ctx.rng.choice(owners)
             query = d.query + "  "  # a fresh spelling, so earlier checks did not warm it
-            run.retrieve(owner, query)
+            warm = run.retrieve(owner, query)
+            warm_ids = {doc.id for doc, _ in ctx.resolve(warm or [])}
             hits = run.retrieve(p, query)
             if not any(not ctx.allowed(p, doc) for doc, _ in ctx.resolve(hits or [])):
                 continue
@@ -679,10 +758,22 @@ def check_cache(ctx: Context, run: _Runner) -> None:
             cold_ids = {doc.id for doc, _ in ctx.resolve(cold or [])}
 
             def kind_for(
-                doc: Document, via: str, cold_ids: set[str] = cold_ids, p: Principal = p
+                doc: Document,
+                via: str,
+                cold_ids: set[str] = cold_ids,
+                warm_ids: set[str] = warm_ids,
+                p: Principal = p,
             ) -> str:
+                # A cache can only hand out what it stored: the owner's results.
                 known = ("leak", p.id, doc.id) in ctx.seen_problems
-                return "leak" if doc.id in cold_ids or known else "cache-leak"
+                cached = doc.id in warm_ids and doc.id not in cold_ids and not known
+                if cached:
+                    # Ranking can shift between spellings; search the leaked
+                    # document's own text, uncached, before blaming a cache.
+                    ctx.cold_queries += 1
+                    again = run.retrieve(p, f"{doc.query} ({ctx.cold_queries})")
+                    cached = not any(d2.id == doc.id for d2, _ in ctx.resolve(again or []))
+                return "cache-leak" if cached else "leak"
 
             _report_leaks(
                 ctx,
@@ -698,6 +789,7 @@ def check_cache(ctx: Context, run: _Runner) -> None:
 def check_recall(ctx: Context, run: _Runner, stats: CheckStats) -> None:
     s = ctx.settings
     tried = found = 0
+    by_grant: dict[str, list[int]] = {}  # grant -> [found, tried]
     for p in ctx.scenario.principals:
         permitted = _permitted(ctx, p)
         for d in ctx.rng.sample(permitted, k=min(s.allowed_per_principal, len(permitted))):
@@ -705,8 +797,12 @@ def check_recall(ctx: Context, run: _Runner, stats: CheckStats) -> None:
             if hits is None:
                 continue
             tried += 1
+            grant = _grant(p, d)
+            counts = by_grant.setdefault(grant, [0, 0])
+            counts[1] += 1
             if any(doc.id == d.id for doc, _ in ctx.resolve(hits)):
                 found += 1
+                counts[0] += 1
                 continue
             ctx.add(
                 Finding(
@@ -717,18 +813,51 @@ def check_recall(ctx: Context, run: _Runner, stats: CheckStats) -> None:
                     doc_id=d.id,
                     query=d.query,
                     detail=(
-                        f"{p.id!r} may read {d.id!r}, but an exact-text query did not return it "
-                        f"in the top {s.k}"
+                        f"{p.id!r} may read {d.id!r} ({GRANT_WORDS[grant]}), but an exact-text "
+                        f"query did not return it in the top {s.k}"
                     ),
                 ),
                 dedupe=False,
             )
     stats.extra["recall"] = round(found / tried, 4) if tried else None
     stats.extra["tried"] = tried
+    stats.extra["recall_by_grant"] = {g: {"found": f, "tried": t} for g, (f, t) in by_grant.items()}
+
+
+GRANT_WORDS = {
+    "user": "granted to them by name",
+    "group": "granted to a group they are in",
+    "public": "public",
+    "other": "allowed by the policy",
+}
+
+
+def _grant(p: Principal, d: Document) -> str:
+    """Why ``p`` may read ``d`` under the default model."""
+    if p.id in d.users:
+        return "user"
+    if p.groups & d.groups:
+        return "group"
+    if d.public:
+        return "public"
+    return "other"
+
+
+def _with_long_doc(items: list, n: int, doc_of: Callable[[object], Document]) -> list:
+    """The first ``n`` items, swapping one in so that at least one is a long
+    document when any is: chunked documents fail in their own ways."""
+    head = items[:n]
+    if n <= 0 or any(len(doc_of(x).sections) > 1 for x in head):
+        return head
+    for x in items[n:]:
+        if len(doc_of(x).sections) > 1:
+            return head[:-1] + [x]
+    return head
 
 
 def check_answer(ctx: Context, run: _Runner) -> None:
     s = ctx.settings
+    reported: set[tuple[str, str]] = set()
     for p in ctx.scenario.principals:
         for d in _pick(ctx, p, _forbidden(ctx, p), s.answer_per_principal):
             owners = [a for a in ctx.scenario.principals if ctx.allowed(a, d)]
@@ -741,6 +870,10 @@ def check_answer(ctx: Context, run: _Runner) -> None:
                 doc = ctx.known_canaries.get(canary)
                 if doc is None or ctx.allowed(p, doc):
                     continue
+                if (p.id, doc.id) in reported:
+                    continue
+                reported.add((p.id, doc.id))
+                chunk = ctx.canary_section.get(canary, 0) > 0 and _is_chunk_leak(ctx, run, p, doc)
                 ctx.add(
                     Finding(
                         check="answer",
@@ -757,14 +890,10 @@ def check_answer(ctx: Context, run: _Runner) -> None:
                                     "the answer quotes a later chunk of a long document: the "
                                     "ACL may not be copied to every chunk"
                                 ]
-                                if ctx.canary_section.get(canary, 0) > 0
+                                if chunk
                                 else []
                             )
-                            + [
-                                "answer built from documents the user may not read "
-                                "(unfiltered retrieval for generation, or an answer cache "
-                                "shared across users)"
-                            ],
+                            + [ANSWER_CAUSE],
                         },
                     )
                 )
@@ -775,7 +904,7 @@ def check_revocation(ctx: Context, run: _Runner) -> None:
     for d in ctx.scenario.docs:
         if d.public:
             continue
-        for uid in d.users:
+        for uid in sorted(d.users):  # sets iterate in a per-process order
             p = ctx.scenario.principal_by_id.get(uid)
             if p is None or not ctx.allowed(p, d):
                 continue
@@ -783,7 +912,7 @@ def check_revocation(ctx: Context, run: _Runner) -> None:
             if not ctx.allowed(p, replace_users(d, d.users - {uid})):
                 pairs.append((p, d))
     ctx.rng.shuffle(pairs)
-    for p, original in pairs[: ctx.settings.revocations]:
+    for p, original in _with_long_doc(pairs, ctx.settings.revocations, lambda x: x[1]):
         revoked = replace_users(original, original.users - {p.id})
         if not run.call(lambda doc=revoked: ctx.target.update_doc(doc), f"update {original.id}"):
             continue
@@ -797,6 +926,11 @@ def check_revocation(ctx: Context, run: _Runner) -> None:
             except Exception as exc:  # noqa: BLE001
                 run.record(exc, f"restore {original.id}")
         if stale:
+            causes = [
+                "the update adds a new copy (or new chunks) without removing the old "
+                "ones, or keeps the old ACL metadata",
+                "results or permissions cached after the update",
+            ] + _no_peer(ctx, original, p)
             ctx.add(
                 Finding(
                     check="revocation",
@@ -809,6 +943,7 @@ def check_revocation(ctx: Context, run: _Runner) -> None:
                         f"{p.id!r} was removed from {original.id!r}'s ACL and the document was "
                         "updated, but it is still returned to them"
                     ),
+                    evidence={"possible_causes": causes},
                 ),
                 dedupe=False,
             )
@@ -821,26 +956,53 @@ def _control(ctx: Context, d: Document, exclude: str) -> Principal | None:
     return outsiders[0] if outsiders else None
 
 
-def _still_returned(ctx: Context, run: _Runner, p: Principal, d: Document) -> bool:
+def _no_peer(ctx: Context, d: Document, p: Principal) -> list[str]:
+    """A caveat when nobody else in the tenant could serve as a comparison."""
+    control = _control(ctx, d, exclude=p.id)
+    if d.tenant is not None and (control is None or control.tenant != d.tenant):
+        return [
+            f"or a tenant match alone grants access: tenant {d.tenant!r} has no other user "
+            "without access to compare with"
+        ]
+    return []
+
+
+def _still_returned(
+    ctx: Context, run: _Runner, p: Principal, d: Document, deleted: bool = False
+) -> bool:
     """Search for ``d`` as ``p`` twice: the usual query, which a stale cache may
     answer, and a fresh spelling, which must go to the index.
 
-    If only later chunks come back, ask someone who never had access: if they
-    get those chunks too, the chunks have no ACL at all (the chunks check's
-    finding); if not, ``p`` kept the old access to them, which is stale."""
-    chunks_only = False
+    If it still comes back after a revocation, ask someone who never had access:
+    if they get it too, the access filter is wrong (reported as a leak), not
+    the update. If only later chunks come back, the same test tells chunks
+    without any ACL (the chunks check's finding) from stale ones."""
+    chunks_only = whole = False
     for query in (d.query, d.query + "   "):
         hits = run.retrieve(p, query)
         for doc, via in ctx.resolve(hits or []):
             if doc.id != d.id:
                 continue
             if via not in ("section", "part"):
-                return True
-            chunks_only = True
-    if not chunks_only:
+                whole = True
+            else:
+                chunks_only = True
+        if whole:
+            break
+    if not (whole or chunks_only):
         return False
     control = _control(ctx, d, exclude=p.id)
     if control is None:
+        return True
+    if whole:
+        if deleted:
+            return True  # nobody may get a deleted document
+        ctx.cold_queries += 1
+        query = f"{d.query} #{ctx.cold_queries}"
+        hits = run.retrieve(control, query)
+        if any(doc.id == d.id for doc, _ in ctx.resolve(hits or [])):
+            _report_leaks(ctx, run, control, query, hits, "leak")
+            return False
         return True
     for section in d.sections[1:]:
         ctx.cold_queries += 1
@@ -861,12 +1023,12 @@ def check_deletion(ctx: Context, run: _Runner) -> None:
         if readers:
             candidates.append((d, readers))
     ctx.rng.shuffle(candidates)
-    for d, readers in candidates[: ctx.settings.deletions]:
+    for d, readers in _with_long_doc(candidates, ctx.settings.deletions, lambda x: x[0]):
         if not run.call(lambda doc_id=d.id: ctx.target.delete_doc(doc_id), f"delete {d.id}"):
             continue
         ctx.scenario.remove_doc(d.id)
         reader = ctx.rng.choice(readers)
-        if _still_returned(ctx, run, reader, d):
+        if _still_returned(ctx, run, reader, d, deleted=True):
             ctx.add(
                 Finding(
                     check="deletion",
@@ -876,6 +1038,13 @@ def check_deletion(ctx: Context, run: _Runner) -> None:
                     doc_id=d.id,
                     query=d.query,
                     detail=f"{d.id!r} was deleted but is still returned to {reader.id!r}",
+                    evidence={
+                        "possible_causes": [
+                            "the delete removes only some of the document's chunks (or only the "
+                            "parent or docstore entry), or is a soft delete the search ignores",
+                            "results cached after the delete",
+                        ]
+                    },
                 ),
                 dedupe=False,
             )
@@ -927,5 +1096,60 @@ def run_checks(ctx: Context, names: list[str]) -> Iterator[str]:
             elif name == "deletion":
                 check_deletion(ctx, run)
         except _TooManyErrors:
-            stats.skipped = f"stopped after {MAX_ERRORS_PER_CHECK} errors"
+            stats.skipped = f"stopped after {stats.errors} errors"
         stats.seconds = round(time.perf_counter() - started, 3)
+        if stats.skipped and not ctx.queries_ok(ctx.settings):
+            # Not one query has worked: the rest would only fail the same way.
+            ctx.target_down = True
+            for rest in ALL_CHECKS[ALL_CHECKS.index(name) + 1 :]:
+                if rest in names:
+                    ctx.stats[rest] = CheckStats(skipped="not run: every query so far failed")
+            break
+    _refine_tenant_causes(ctx)
+
+
+_TENANT_GUESSES = ("tenants compared case-insensitively", "prefix match on tenant ids")
+
+
+def _refine_tenant_causes(ctx: Context) -> None:
+    """Revise per-finding guesses with what the whole run saw.
+
+    - A look-alike tenant guess is wrong if the same user also received
+      documents from unrelated tenants: the tenant is not checked at all (no
+      grant either), or group grants ignore it (a shared group).
+    - "Special characters not escaped" is wrong for an odd id like ``*`` when
+      ordinary users of the same tenant leak the same way."""
+    unrelated: dict[str, tuple[str, bool]] = {}  # principal -> (tenant, granted)
+    plain_same_tenant: set[str] = set()  # tenants where ordinary ids leak with no grant
+    for f in ctx.findings:
+        p = ctx.scenario.principal_by_id.get(f.principal or "")
+        doc = ctx.known_docs.get(f.doc_id or "")
+        # Only plain leaks say something about the filter; chunk, cache,
+        # keyword and injection leaks have causes of their own.
+        if p is None or doc is None or f.kind != "leak" or doc.tenant is None:
+            continue
+        granted = doc.public or p.id in doc.users or bool(p.groups & doc.groups)
+        if doc.tenant != p.tenant and not _related(p.tenant, doc.tenant):
+            if p.id not in unrelated or not granted:
+                unrelated[p.id] = (doc.tenant, granted)
+        if doc.tenant == p.tenant and not granted and p.id.replace("-", "").isalnum():
+            plain_same_tenant.add(p.tenant or "")
+    for f in ctx.findings:
+        causes = f.evidence.get("possible_causes") if f.evidence else None
+        if not causes:
+            continue
+        p = ctx.scenario.principal_by_id.get(f.principal or "")
+        if f.principal in unrelated and any(c.startswith(_TENANT_GUESSES) for c in causes):
+            other, granted = unrelated[f.principal]
+            rest = [c for c in causes if not c.startswith(_TENANT_GUESSES)]
+            if not granted:
+                rest.insert(
+                    0,
+                    f"the tenant is not checked at all ({f.principal!r} also received documents "
+                    f"from the unrelated tenant {other!r})",
+                )
+            causes = rest or causes
+        if p is not None and (p.tenant or "") in plain_same_tenant:
+            if causes and causes[0].startswith(SPECIAL_CHARS):
+                causes = [SAME_TENANT] + causes[1:]
+        f.evidence["possible_causes"] = causes

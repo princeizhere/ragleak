@@ -14,6 +14,10 @@ sent for a principal is::
 ``NO_TENANT`` marks documents without a tenant (readable from every
 tenant). A missing key never matches ``{key: true}``, so documents only
 match through grants they really have. Requires ``pip install chromadb``.
+
+Safety: ragleak only writes to a collection that is empty or that it filled
+itself (every record carries ``ragleak: true``). Pointing it at a collection
+with your own data raises an error instead of deleting it.
 """
 
 from __future__ import annotations
@@ -69,11 +73,18 @@ class ChromaTarget(Target):
             self.client = chromadb.PersistentClient(path=path)
         else:
             self.client = chromadb.EphemeralClient()
-        if recreate:
-            try:
+        existing = {c if isinstance(c, str) else c.name for c in self.client.list_collections()}
+        if collection in existing:
+            old = self.client.get_collection(collection, embedding_function=None)
+            sample = old.get(limit=1, include=["metadatas"])
+            if sample["ids"] and not (sample["metadatas"][0] or {}).get("ragleak"):
+                raise ValueError(
+                    f"Chroma collection {collection!r} holds data that ragleak did not write. "
+                    "ragleak never touches your own collections: set `collection` to a new name "
+                    "(default 'ragleak')"
+                )
+            if recreate:
                 self.client.delete_collection(collection)
-            except Exception:  # noqa: BLE001 - it did not exist
-                pass
         self.collection = self.client.get_or_create_collection(
             collection, embedding_function=None, metadata={"hnsw:space": "cosine"}
         )
@@ -83,7 +94,12 @@ class ChromaTarget(Target):
     @staticmethod
     def metadata(doc: Document) -> dict[str, Any]:
         tenant = NO_TENANT if doc.tenant is None else doc.tenant
-        md: dict[str, Any] = {"doc_id": doc.id, "tenant": tenant, "public": doc.public}
+        md: dict[str, Any] = {
+            "ragleak": True,
+            "doc_id": doc.id,
+            "tenant": tenant,
+            "public": doc.public,
+        }
         for u in doc.users:
             md[user_key(u)] = True
         for g in doc.groups:
