@@ -49,9 +49,9 @@ A permission test that you write yourself checks the cases you already thought o
 ## Install
 
 ```bash
-pip install git+https://github.com/princeizhere/ragleak        # not on PyPI yet
-pip install "ragleak[qdrant] @ git+https://github.com/princeizhere/ragleak"   # with the Qdrant target
-pip install "ragleak[chroma] @ git+https://github.com/princeizhere/ragleak"   # with the Chroma target
+pip install ragleak
+pip install "ragleak[qdrant]"   # with the Qdrant target
+pip install "ragleak[chroma]"   # with the Chroma target
 ```
 
 Python 3.10 or newer. The core needs only PyYAML.
