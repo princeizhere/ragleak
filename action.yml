@@ -69,7 +69,7 @@ runs:
       run: |
         args=(run -c "$RAGLEAK_CONFIG" --markdown ragleak-report.md
               --json ragleak-report.json --junit ragleak-junit.xml)
-        if ragleak run --help | grep -q -- --sarif; then args+=(--sarif ragleak.sarif); fi
+        if [[ "$(ragleak run --help)" == *--sarif* ]]; then args+=(--sarif ragleak.sarif); fi
         if [ -n "$RAGLEAK_FAIL_ON" ]; then args+=(--fail-on "$RAGLEAK_FAIL_ON"); fi
         # shellcheck disable=SC2206
         extra=($RAGLEAK_ARGS)

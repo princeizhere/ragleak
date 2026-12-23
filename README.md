@@ -179,6 +179,8 @@ So a broken token or a wrong `id_field` fails CI instead of passing. Config mist
 
 ## Connect your system
 
+`login`, file uploads, `workers`, SARIF, `type: pgvector` and `init --target` need ragleak 0.3.0 or later. Until it is on PyPI, install from the repository: `pip install "git+https://github.com/princeizhere/ragleak"`.
+
 ### Python functions
 
 Point ragleak at your own code. Your functions receive plain dicts and do not need to import ragleak:
@@ -373,7 +375,7 @@ It writes a Markdown summary to the job page, plus `ragleak-report.json` and `ra
 To see findings under the repository's Security tab, upload the SARIF report (ragleak 0.3.0 or later). The job needs `permissions: {security-events: write, contents: read}`:
 
 ```yaml
-- uses: github/codeql-action/upload-sarif@v3
+- uses: github/codeql-action/upload-sarif@v4
   if: always()
   with:
     sarif_file: ragleak.sarif
