@@ -108,7 +108,7 @@ ragleak run
 - uses: actions/setup-python@v5
   with:
     python-version: "3.12"
-- uses: princeizhere/ragleak@v0.2.1
+- uses: princeizhere/ragleak@v0.3.0
   with:
     config: ragleak.yaml
 ```
@@ -179,7 +179,7 @@ So a broken token or a wrong `id_field` fails CI instead of passing. Config mist
 
 ## Connect your system
 
-`login`, file uploads, `workers`, SARIF, `type: pgvector` and `init --target` need ragleak 0.3.0 or later. Until it is on PyPI, install from the repository: `pip install "git+https://github.com/princeizhere/ragleak"`.
+`login`, file uploads, `workers`, SARIF, `type: pgvector` and `init --target` need ragleak 0.3.0 or later.
 
 ### Python functions
 
@@ -361,7 +361,7 @@ Add the GitHub Action to a workflow that starts your test environment:
 - uses: actions/setup-python@v5
   with:
     python-version: "3.12"
-- uses: princeizhere/ragleak@v0.2.1
+- uses: princeizhere/ragleak@v0.3.0
   with:
     config: ragleak.yaml
     install: "-r requirements.txt"   # what your target needs (optional)
