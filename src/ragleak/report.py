@@ -78,7 +78,7 @@ def to_text(result: Result, fail_on: str = "high", limit: int = 15) -> str:
 
     causes = cause_summary(result.findings)
     if causes:
-        lines.append("Possible causes (guessed from the ids involved)")
+        lines.append("Possible causes")
         for cause, n in causes[:8]:
             lines.append(f"  {n:>4} x {cause}")
         lines.append("")
@@ -118,6 +118,7 @@ def to_dict(result: Result, fail_on: str = "high") -> dict:
         "findings": [f.to_dict() for f in _sorted(result.findings)],
         "notes": result.notes,
         "problems": result.problems,
+        "baselined": [f.to_dict() for f in result.baselined],
     }
 
 

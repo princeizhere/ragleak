@@ -5,7 +5,7 @@
 ```bash
 cd examples/http_service
 python server.py &           # http://127.0.0.1:8765
-ragleak run                  # FAIL: 40 answer leaks; isolation, cache and recall pass
+ragleak run                  # FAIL: 37 answer leaks; the search checks pass
 kill %1
 SECURE=1 python server.py &  # cache keyed by user and question
 ragleak run                  # PASS

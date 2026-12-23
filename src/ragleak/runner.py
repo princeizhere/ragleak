@@ -38,6 +38,8 @@ class Result:
     # Reasons the run cannot be trusted (checks aborted, nothing matched).
     # Any problem fails the run unless fail_on is "never".
     problems: list[str] = field(default_factory=list)
+    # Findings accepted by a baseline file; they do not fail the run.
+    baselined: list[Finding] = field(default_factory=list)
 
     def counts(self) -> Counter:
         return Counter(f.severity for f in self.findings)

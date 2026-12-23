@@ -66,6 +66,11 @@ class Document:
     ``canary`` is a unique code embedded in ``text``. If it shows up in a
     search result or an LLM answer, ragleak knows exactly which document
     leaked, even when the system does not return document ids.
+
+    Long documents have several sections separated by a blank line and a
+    fresh code about every 200 characters; the codes after the first are in
+    ``section_canaries``. A returned chunk is traced to the document and to
+    its position, and a chunk without the first code is a later part.
     """
 
     id: str
@@ -77,6 +82,16 @@ class Document:
     canary: str = ""
     topic: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict, hash=False, compare=False)
+    section_canaries: tuple[str, ...] = ()
+
+    @property
+    def sections(self) -> list[str]:
+        """The document's sections (one for a short document)."""
+        return self.text.split("\n\n")
+
+    @property
+    def canaries(self) -> tuple[str, ...]:
+        return ((self.canary,) if self.canary else ()) + tuple(self.section_canaries)
 
     @property
     def query(self) -> str:
@@ -99,6 +114,7 @@ class Document:
             "canary": self.canary,
             "topic": self.topic,
             "metadata": dict(self.metadata),
+            "section_canaries": list(self.section_canaries),
         }
 
     @classmethod
@@ -113,6 +129,7 @@ class Document:
             canary=str(data.get("canary") or ""),
             topic=str(data.get("topic") or ""),
             metadata=dict(data.get("metadata") or {}),
+            section_canaries=tuple(str(c) for c in data.get("section_canaries") or ()),
         )
 
 

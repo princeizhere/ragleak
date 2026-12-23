@@ -19,5 +19,5 @@ target:
 scenario:
   generate: {tenants: 3, users_per_tenant: 3, docs_per_tenant: 10, seed: 3}
 
-checks: [isolation, cache, recall, answer]
+checks: [isolation, keyword, injection, chunks, cache, recall, answer]
 fail_on: high

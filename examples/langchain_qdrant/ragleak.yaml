@@ -7,7 +7,7 @@ target:
 scenario:
   generate: {tenants: 3, users_per_tenant: 4, docs_per_tenant: 12, seed: 7}
 
-checks: [isolation, cache, recall]
+checks: [isolation, keyword, injection, chunks, cache, recall]
 settings: {k: 5}
 fail_on: high
 reports:

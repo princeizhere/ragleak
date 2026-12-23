@@ -5,7 +5,7 @@
 ```bash
 pip install "ragleak[qdrant]" langchain-qdrant
 cd examples/langchain_qdrant
-ragleak run                  # FAIL: 84 critical (group grant ignores the tenant)
+ragleak run                  # FAIL: 110 critical (group grant ignores the tenant)
 APP_SECURE=1 ragleak run     # PASS: the tenant check is in `must`
 ```
 

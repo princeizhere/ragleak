@@ -17,6 +17,10 @@ EXPECTED = {
     "stale-acl": ("revocation", "stale-after-revoke"),
     "soft-delete": ("deletion", "stale-after-delete"),
     "shared-cache": ("cache", "cache-leak"),
+    "chunk-acl": ("chunks", "chunk-leak"),
+    "keyword-unfiltered": ("keyword", "keyword-leak"),
+    "self-query": ("injection", "injection-leak"),
+    "expanded-groups": ("membership", "stale-after-group-removal"),
 }
 
 
@@ -40,9 +44,12 @@ def test_secure_app_has_no_findings(seed):
 @pytest.mark.parametrize("seed", [1, 2])
 def test_each_bug_is_caught(bug, seed):
     result = _run([bug], seed=seed)
-    kinds = Counter((f.check, f.kind) for f in result.findings)
-    assert kinds[EXPECTED[bug]] > 0, kinds
     assert result.failed("high")
+    # The dedicated check catches it on its own, with the specific kind.
+    check, kind = EXPECTED[bug]
+    alone = _run([bug], seed=seed, checks=[check])
+    kinds = Counter((f.check, f.kind) for f in alone.findings)
+    assert kinds[(check, kind)] > 0, kinds
 
 
 def test_only_selected_checks_run():

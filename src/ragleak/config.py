@@ -10,8 +10,10 @@ Example::
       generate: {tenants: 3, users_per_tenant: 4, docs_per_tenant: 12, seed: 1}
       # or: file: scenario.json
     policy: default            # or module:function
-    checks: [isolation, cache, recall, answer, revocation, deletion]
+    checks: [isolation, keyword, injection, chunks, cache, recall, answer,
+             revocation, membership, deletion]     # default: all of them
     settings: {k: 5, forbidden_per_principal: 6}
+    baseline: ragleak-baseline.json   # optional: accepted findings
     ingest: true               # false if you loaded the documents yourself
     fail_on: high              # info | low | medium | high | critical | never
     reports:
@@ -44,6 +46,7 @@ target:
   # update: myapp.search:update       # enables the revocation check
   # delete: myapp.search:delete       # enables the deletion check
   # answer: myapp.search:answer       # enables the answer-leak check
+  # update_principal: myapp.search:set_groups   # enables the membership check
   # id_key: metadata.doc_id           # where your results keep the document id
 
   # http: test a running service instead
@@ -63,11 +66,15 @@ scenario:
     docs_per_tenant: 12
     adversarial: true
     seed: 1
+    long_docs: 2                      # long documents per tenant (chunking test)
 
-checks: [isolation, cache, recall, answer, revocation, deletion]
+# All checks run by default; checks your target cannot support are skipped.
+# checks: [isolation, keyword, injection, chunks, cache, recall, answer,
+#          revocation, membership, deletion]
 settings:
   k: 5
 fail_on: high
+# baseline: ragleak-baseline.json     # accept known findings (ragleak run --write-baseline)
 reports:
   json: ragleak-report.json
   markdown: ragleak-report.md
@@ -90,6 +97,7 @@ class RunConfig:
     fail_on: str = "high"
     reports: dict[str, str | None] = field(default_factory=dict)
     base_dir: Path = Path(".")
+    baseline: str | None = None
 
 
 def build_scenario(cfg: dict[str, Any] | None, base_dir: Path) -> Scenario:
@@ -162,6 +170,10 @@ def load_config(path: str | Path) -> RunConfig:
     except (OSError, ValueError, ImportError, AttributeError, TypeError) as exc:
         raise ConfigError(str(exc)) from exc
 
+    baseline = raw.get("baseline")
+    if baseline is not None:
+        baseline = str(baseline if Path(baseline).is_absolute() else base_dir / baseline)
+
     return RunConfig(
         target=target,
         scenario=scenario,
@@ -172,4 +184,5 @@ def load_config(path: str | Path) -> RunConfig:
         fail_on=fail_on,
         reports=reports,
         base_dir=base_dir,
+        baseline=baseline,
     )

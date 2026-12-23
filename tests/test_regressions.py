@@ -131,7 +131,7 @@ def test_revocation_restores_access_even_when_the_check_stops():
     target.prepare(scenario)
     run(target, scenario, settings=Settings(seed=1), checks=["revocation"], ingest=False)
     for d in scenario.docs:
-        assert target.records[d.id].acl_users == d.users
+        assert target.acl_of(d.id) == d.users
 
 
 def test_scenario_strings_are_single_ids():

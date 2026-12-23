@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .baseline import apply_baseline, load_baseline, write_baseline
 from .checks import ALL_CHECKS, Settings
 from .config import EXAMPLE_CONFIG, ConfigError, load_config
 from .model import SEVERITIES
@@ -76,6 +77,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     except SetupError as exc:
         print(f"ragleak: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    baseline = args.baseline or cfg.baseline
+    if baseline and not args.write_baseline:
+        try:
+            apply_baseline(result, load_baseline(baseline))
+        except ValueError as exc:
+            print(f"ragleak: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+    if args.write_baseline:
+        n = write_baseline(result, args.write_baseline)
+        print(f"wrote {n} finding(s) to {args.write_baseline}", file=sys.stderr)
+        apply_baseline(result, load_baseline(args.write_baseline))
     outputs = dict(cfg.reports)
     for fmt in ("json", "markdown", "junit"):
         if getattr(args, fmt):
@@ -196,6 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("run", help="test the system described in a config file")
     p.add_argument("-c", "--config", default="ragleak.yaml", help="config file (ragleak.yaml)")
+    p.add_argument(
+        "--baseline", metavar="PATH", help="known findings to accept (fail only on new ones)"
+    )
+    p.add_argument(
+        "--write-baseline", metavar="PATH", help="write the current findings as a baseline"
+    )
     _add_report_args(p)
     p.set_defaults(func=cmd_run)
 

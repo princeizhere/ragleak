@@ -83,6 +83,7 @@ class HttpTarget(Target):
         ingest: dict[str, Any] | None = None,
         update: dict[str, Any] | None = None,
         delete: dict[str, Any] | None = None,
+        update_principal: dict[str, Any] | None = None,
         timeout: float = 30.0,
         name: str | None = None,
     ):
@@ -92,6 +93,7 @@ class HttpTarget(Target):
             ("ingest", ingest),
             ("update", update),
             ("delete", delete),
+            ("update_principal", update_principal),
         ):
             if cfg is not None and (not isinstance(cfg, dict) or "url" not in cfg):
                 raise ValueError(f"http target: {op}.url is required")
@@ -100,6 +102,7 @@ class HttpTarget(Target):
         self.ingest_cfg = ingest
         self.update_cfg = update
         self.delete_cfg = delete
+        self.update_principal_cfg = update_principal
         self.timeout = timeout
         self.name = name or f"http:{search['url']}"
 
@@ -213,6 +216,19 @@ class HttpTarget(Target):
         if not self.delete_cfg:
             raise NotImplementedError
         self._call(self.delete_cfg, {"doc_id": doc_id}, default_method="DELETE")
+
+    def update_principal(self, principal: Principal) -> None:
+        if not self.update_principal_cfg:
+            raise NotImplementedError
+        self._call(
+            self.update_principal_cfg,
+            self._principal_values(principal),
+            default_method="POST" if "body" in self.update_principal_cfg else "PUT",
+        )
+
+    @property
+    def can_update_principal(self) -> bool:
+        return bool(self.update_principal_cfg)
 
     @property
     def can_update(self) -> bool:

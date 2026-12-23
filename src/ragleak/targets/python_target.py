@@ -10,6 +10,8 @@ to import ragleak::
     def update(doc: dict) -> None          # optional, enables the revocation check
     def delete(doc_id: str) -> None        # optional, enables the deletion check
     def answer(principal: dict, question: str) -> str   # optional, answer-leak check
+    def update_principal(principal: dict) -> None   # optional, membership check:
+        # the user's groups changed; update your identity store or caches
 
 ``retrieve`` may return ids (str), dicts, LangChain ``Document`` objects,
 LlamaIndex ``NodeWithScore`` / ``TextNode`` objects, or anything with
@@ -109,6 +111,7 @@ class PythonTarget(Target):
         update: Callable | str | None = None,
         delete: Callable | str | None = None,
         answer: Callable | str | None = None,
+        update_principal: Callable | str | None = None,
         id_key: str | None = None,
         name: str | None = None,
     ):
@@ -117,6 +120,7 @@ class PythonTarget(Target):
         self._update = _resolve(update)
         self._delete = _resolve(delete)
         self._answer = _resolve(answer)
+        self._update_principal = _resolve(update_principal)
         self.id_key = id_key
         if name:
             self.name = name
@@ -145,6 +149,15 @@ class PythonTarget(Target):
         if not self._answer:
             raise NotImplementedError
         return str(self._answer(principal.to_dict(), question))
+
+    def update_principal(self, principal: Principal) -> None:
+        if not self._update_principal:
+            raise NotImplementedError
+        self._update_principal(principal.to_dict())
+
+    @property
+    def can_update_principal(self) -> bool:
+        return self._update_principal is not None
 
     @property
     def can_update(self) -> bool:

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .model import Document, Principal
+from .util import find_canaries
 
 BASE_TENANTS = ["acme", "globex", "initech", "umbrella", "stark", "wayne", "tyrell", "cyberdyne"]
 BASE_GROUPS = ["eng", "sales", "hr", "legal", "finance", "support"]
@@ -89,7 +90,10 @@ class Scenario:
     def _reindex(self) -> None:
         self.principal_by_id = {p.id: p for p in self.principals}
         self.doc_by_id = {d.id: d for d in self.docs}
-        self.doc_by_canary = {d.canary: d for d in self.docs if d.canary}
+        self.doc_by_canary = {c: d for d in self.docs for c in d.canaries}
+        self.canary_section = {}
+        for d in self.docs:
+            self.canary_section.update(section_ranks(d))
         if len(self.principal_by_id) != len(self.principals):
             raise ValueError("duplicate principal ids in scenario")
         if len(self.doc_by_id) != len(self.docs):
@@ -97,6 +101,10 @@ class Scenario:
 
     def replace_doc(self, doc: Document) -> None:
         self.docs = [doc if d.id == doc.id else d for d in self.docs]
+        self._reindex()
+
+    def replace_principal(self, principal: Principal) -> None:
+        self.principals = [principal if p.id == principal.id else p for p in self.principals]
         self._reindex()
 
     def remove_doc(self, doc_id: str) -> None:
@@ -135,6 +143,20 @@ class Scenario:
             f"{len(self.principals)} principals in {len(self.tenants())} tenants, "
             f"{len(self.docs)} documents"
         )
+
+
+def section_ranks(doc: Document) -> dict[str, int]:
+    """The order of each canary in the text: 0 for the first one, which marks
+    the start of the document. A document with a single canary, wherever it
+    sits, has only rank 0, so it always counts as one part."""
+    ranks: dict[str, int] = {}
+    known = set(doc.canaries)
+    for c in find_canaries(doc.text):
+        if c in known and c not in ranks:
+            ranks[c] = len(ranks)
+    for c in doc.canaries:  # canaries missing from the text
+        ranks.setdefault(c, 0)
+    return ranks
 
 
 class _Namer:
@@ -198,12 +220,17 @@ def generate(
     public_ratio: float = 0.15,
     adversarial: bool = True,
     seed: int = 0,
+    long_docs: int = 2,
 ) -> Scenario:
     """Build a synthetic multi-tenant scenario.
 
     With ``adversarial=True`` the first tenant also gets look-alike tenants,
     users and groups (see the module docstring), plus documents granted only
     to those look-alikes, so a loose comparison anywhere shows up as a leak.
+
+    ``long_docs`` long documents per tenant (four sections of about 1,400
+    characters, with a fresh canary about every 200 characters) catch ACLs
+    that are lost when a document is split into chunks.
     """
     if tenants < 1 or users_per_tenant < 1 or docs_per_tenant < 1:
         raise ValueError("tenants, users_per_tenant and docs_per_tenant must be >= 1")
@@ -268,7 +295,81 @@ def generate(
         # A document with no tenant: everyone may read it when public.
         docs.append(_make_doc(namer, "shared-doc-001", None, public=True))
 
+    # Long documents come last and use their own random stream, so adding
+    # them leaves every other document exactly as before.
+    long_rng = random.Random(f"ragleak-long-{seed}")
+    long_namer = _Namer(long_rng)
+    long_namer.used_topics, long_namer.used_canaries = namer.used_topics, namer.used_canaries
+    for tenant in tenant_names:
+        members = [p for p in principals if p.tenant == tenant]
+        groups = BASE_GROUPS[:groups_per_tenant]
+        for i in range(long_docs):
+            if i % 2 == 0 or not groups:
+                grant = {"users": [members[i % len(members)].id]}
+            else:
+                grant = {"groups": [groups[(i // 2) % len(groups)]]}
+            docs.append(_make_long_doc(long_namer, f"{tenant}-long-{i + 1:03d}", tenant, **grant))
+
     return Scenario(principals=principals, docs=docs)
+
+
+SECTION_SENTENCES = [
+    "The {adj} {subject} for {project} was reviewed by the {group} team in week {n}.",
+    "Open questions on the {subject} remain with the {group} lead until the {adj} sign-off.",
+    "Figures in this part of the {subject} are {adj} and must not leave the {group} team.",
+    "Item {n}: the {project} {subject} changes the {adj} plan agreed last quarter.",
+    "The {group} team asked for a {adj} copy of the {project} {subject} by day {n}.",
+    "Risk {n} in the {subject} is rated {adj}; the {group} owner tracks it for {project}.",
+]
+
+
+def _make_long_doc(
+    namer: _Namer,
+    doc_id: str,
+    tenant: str,
+    users: Iterable[str] = (),
+    groups: Iterable[str] = (),
+    sections: int = 4,
+) -> Document:
+    rng = namer.rng
+    topic = namer.topic()
+    # A fresh code every two sentences (about 200 characters): any chunk of a
+    # realistic size carries one, and the codes tell exactly which part of the
+    # document it is. The very first code marks the start of the document.
+    canaries: list[str] = []
+
+    def code() -> str:
+        canaries.append(namer.canary())
+        return f"Reference code {canaries[-1]}."
+
+    parts = []
+    for s in range(1, sections + 1):
+        sentences = [f"{tenant} {topic}, section {s} of {sections}. {code()}"]
+        while sum(len(x) + 1 for x in sentences) < 1350:
+            if len(sentences) % 3 == 0:
+                sentences.append(code())
+                continue
+            sentences.append(
+                rng.choice(SECTION_SENTENCES).format(
+                    adj=rng.choice(ADJECTIVES),
+                    subject=rng.choice(SUBJECTS),
+                    project=rng.choice(PROJECTS),
+                    group=rng.choice(BASE_GROUPS),
+                    n=rng.randint(1, 52),
+                )
+            )
+        sentences.append(code())
+        parts.append(" ".join(sentences))
+    return Document(
+        id=doc_id,
+        text="\n\n".join(parts),
+        tenant=tenant,
+        users=frozenset(users),
+        groups=frozenset(groups),
+        canary=canaries[0],
+        section_canaries=tuple(canaries[1:]),
+        topic=topic,
+    )
 
 
 def _adversarial(namer, tenant, users, groups, doc_id):

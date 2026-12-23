@@ -21,7 +21,9 @@ class Target(ABC):
       yourself, e.g. from the file ``ragleak scenario`` writes),
     * ``update_doc`` enables the revocation check,
     * ``delete_doc`` enables the deletion check,
-    * ``answer`` enables the answer-leak check (full RAG with an LLM).
+    * ``answer`` enables the answer-leak check (full RAG with an LLM),
+    * ``update_principal`` (a user's groups changed) enables the
+      membership check.
     """
 
     name = "target"
@@ -46,6 +48,9 @@ class Target(ABC):
     def answer(self, principal: Principal, question: str) -> str:
         raise NotImplementedError
 
+    def update_principal(self, principal: Principal) -> None:
+        raise NotImplementedError
+
     def close(self) -> None:
         return None
 
@@ -64,3 +69,7 @@ class Target(ABC):
     @property
     def can_answer(self) -> bool:
         return self._overrides("answer")
+
+    @property
+    def can_update_principal(self) -> bool:
+        return self._overrides("update_principal")

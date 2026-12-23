@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ragleak"
-version = "0.1.0"
+version = "0.2.0"
 description = "Test RAG and vector-search systems for permission leaks, stale access and broken metadata filters."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,6 +22,7 @@ dependencies = ["pyyaml>=6.0"]
 
 [project.optional-dependencies]
 qdrant = ["qdrant-client>=1.12"]
+chroma = ["chromadb>=0.5"]
 langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.12"]
 dev = ["pytest>=8", "ruff>=0.6", "qdrant-client>=1.12"]

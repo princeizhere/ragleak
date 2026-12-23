@@ -36,4 +36,8 @@ def build_target(cfg: dict[str, Any]) -> Target:
         from .qdrant_target import QdrantTarget
 
         return QdrantTarget(**cfg)
-    raise ValueError(f"unknown target type {kind!r} (use python, http, qdrant or memory)")
+    if kind == "chroma":
+        from .chroma_target import ChromaTarget
+
+        return ChromaTarget(**cfg)
+    raise ValueError(f"unknown target type {kind!r} (use python, http, qdrant, chroma or memory)")

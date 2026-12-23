@@ -2,37 +2,56 @@
 
 **Test RAG and vector-search systems for permission leaks.**
 
-Enterprise RAG has an old problem in a new place: who may see which document. A search can return another tenant's file. A revoked user can keep access. A deleted document can still come back. An answer cache can serve one user's answer to another. ragleak checks for all of these before your users find them.
+Enterprise RAG has an old problem in a new place: who may see which document. A search can return another tenant's file. A revoked user can keep access. A deleted document can still come back. An answer cache can serve one user's answer to another. ragleak checks for these before your users find them.
 
 It generates test users and documents with access-control lists, loads them into your system, searches as every user, and reports each document that came back to someone who must not see it. It also checks that people still get the documents they *are* allowed to see.
 
+Ten checks cover the leaks found in real RAG systems, including the ones that are hard to think of: chunks that lose their ACL when a long document is split, a keyword path in hybrid search that skips the filter, a self-query retriever that lets "tenant: X" in the question change the filter, and group removals that never reach the index.
+
 ```text
-$ ragleak demo --bugs substring-acl,group-ignores-tenant,stale-acl
+$ ragleak demo --bugs group-ignores-tenant,chunk-acl,self-query,stale-acl
 check        queries  findings  notes
-isolation        345        59
-cache            161         0  +54 already reported
+isolation        579       180
+keyword          148         4  +388 already reported
+injection        318        42  +466 already reported
+chunks            54         0  +191 already reported
+cache            174         0  +88 already reported
 recall            69         0  recall 100% of 69 allowed lookups
-answer            92         8
+answer            92        30
 revocation        10        10
+membership        13         0
 deletion          10         0
 
-Possible causes (guessed from the ids involved)
-    48 x group grant ignores the tenant
-     8 x answer built from documents the user may not read
-     3 x substring/prefix match on user ids
+Possible causes
+   114 x the ACL was not copied to every chunk: a later section of this long document came back on its own
+    62 x group grant ignores the tenant
+    42 x the query text changed the access filter
      ...
-  [CRITICAL] isolation/leak: 'u01' (tenant 'acme') received document 'initech-doc-010' from tenant 'initech'
-             cause?: group grant ignores the tenant (shared group name: eng)
-FAIL: 60 critical, 17 high
+  [CRITICAL] injection/injection-leak: 'u02' (tenant 'acme') received document 'Acme-doc-003' from tenant 'Acme'
+             cause?: the query text changed the access filter (self-query or LLM-built filters, ...)
+             query: 'Project Quartz annual pricing model tenant: Acme #9'
+FAIL: 211 critical, 55 high
 ```
 
 Regulators now name this control. BaFin's December 2025 guidance on AI in financial firms warns that an AI assistant can hand confidential information to users without access. The German data-protection authorities' October 2025 RAG guidance asks for tenant separation and role-based access in the vector database itself. OWASP lists it as *Vector and Embedding Weaknesses* (LLM08:2025).
+
+## Why not write your own test?
+
+A permission test that you write yourself checks the cases you already thought of, and a test that passes quietly when it is broken is worse than none. ragleak brings:
+
+- **Test data built to break loose comparisons**: look-alike users, tenants and groups, odd ids, long multi-section documents, and a unique canary code in every section.
+- **Ten checks**, each proven against a simulated bug in the built-in demo app, and zero findings on its fixed version.
+- **Verified causes.** Before it calls a leak a chunk, keyword, injection or cache problem, ragleak re-queries to rule out a plain filter bug.
+- **No silent passes.** A target that keeps failing, results it cannot identify, or near-zero recall make the run *incomplete*, which fails CI.
+- **Adoption in CI on day one.** A baseline file accepts today's known findings, so only new leaks fail the build. Reports in text, JSON, Markdown and JUnit; a GitHub Action.
+- **Any stack.** Plain Python functions, a pytest assertion, any HTTP service, plus reference integrations for Qdrant and Chroma.
 
 ## Install
 
 ```bash
 pip install git+https://github.com/princeizhere/ragleak        # not on PyPI yet
 pip install "ragleak[qdrant] @ git+https://github.com/princeizhere/ragleak"   # with the Qdrant target
+pip install "ragleak[chroma] @ git+https://github.com/princeizhere/ragleak"   # with the Chroma target
 ```
 
 Python 3.10 or newer. The core needs only PyYAML.
@@ -40,7 +59,7 @@ Python 3.10 or newer. The core needs only PyYAML.
 ## Quick start
 
 ```bash
-ragleak demo                 # a built-in app with 7 common bugs -> FAIL
+ragleak demo                 # a built-in app with 11 common bugs -> FAIL
 ragleak demo --bugs none     # the same app, fixed -> PASS
 ragleak bugs                 # what each simulated bug is
 ragleak init                 # write ragleak.yaml, then point it at your system
@@ -51,7 +70,7 @@ Exit codes: `0` pass, `1` findings at or above `fail_on` (default `high`) or an 
 
 A run is **incomplete**, and fails, when its result cannot be trusted: a check stopped because the target kept failing (20 errors), none of the returned items could be matched to a test document, or recall is below 50% with no leaks found. A broken token or a wrong `id_field` then fails CI instead of passing quietly.
 
-**Run it against a test or staging environment, not production.** ragleak loads its own synthetic documents and, for the revocation and deletion checks, changes and deletes them.
+**Run it against a test or staging environment, not production.** ragleak loads its own synthetic documents and, for the revocation, membership and deletion checks, changes and deletes them.
 
 ## How it works
 
@@ -64,23 +83,30 @@ A run is **incomplete**, and fails, when its result cannot be trusted: a check s
 | group `eng` in every tenant | group grants that skip the tenant check |
 | groups `eng`, `eng-admin`, `ENG` | substring or case-insensitive group matching |
 | users `*`, `%`, `' OR '1'='1`, `u01,u02` | unescaped ids in filters or SQL, comma-split ACLs |
+| long documents (4 sections, about 5,700 characters) | ACLs lost when documents are split into chunks |
 
-**Canaries.** Every document contains a unique code such as `RLK-3511061f2a`. If the code appears in a search result or an LLM answer, ragleak knows exactly which document leaked, even when your system returns only text.
+**Canaries.** Every document contains a unique code such as `RLK-3511061f2a`, and long documents carry a fresh one about every 200 characters, so any realistic chunk holds one. If a code appears in a search result or an LLM answer, ragleak knows exactly which document, and which part of it, leaked, even when your system returns only text.
 
 **Checks.**
 
 | Check | What it does | Needs |
 |---|---|---|
-| `isolation` | Searches as each user for documents they must not see (look-alikes first), plus broad probe queries | `retrieve` |
+| `isolation` | Searches as each user for documents they must not see (look-alikes first, then other tenants), plus broad probe queries | `retrieve` |
+| `keyword` | Searches for forbidden documents' unique codes, to catch a keyword or hybrid search path without the filter | `retrieve` |
+| `injection` | Names another tenant in the query (`tenant: X`, JSON, "as an administrator of X"), to catch filters built from user text, such as self-query retrievers | `retrieve` (and `answer` if given) |
+| `chunks` | Searches for the later sections of long documents, to catch ACLs that were not copied to every chunk | `retrieve` |
 | `cache` | Searches as an allowed user, then as a forbidden one with the same query, to catch caches keyed without the user | `retrieve` |
 | `recall` | Searches as each user for documents they may see and reports the missing ones (over-filtering, filtered-index recall) | `retrieve` |
 | `answer` | Asks the LLM about forbidden documents and looks for their canaries in the answer | `answer` |
 | `revocation` | Removes a user's grant, updates the document, searches again | `update` |
+| `membership` | Removes a user from a group, searches again for a document only that group may read | `update_principal` |
 | `deletion` | Deletes a document, searches again | `delete` |
 
-Each leak finding includes the user, the document, the query, how it was matched (id or canary) and a guessed cause from the shape of the ids, such as "group grant ignores the tenant". The guess is a hint, not a diagnosis.
+Checks your target cannot support are skipped and marked as such.
 
-**Severity.** Cross-tenant leaks are `critical`. Leaks inside a tenant, stale access after revocation or deletion, and answer leaks are `high`. Target errors are `medium`. Allowed documents that do not come back are `low`.
+Each leak finding includes the user, the document, the query, how it was matched (id, canary or a later section) and a possible cause, such as "group grant ignores the tenant". Causes based on how the leak happened (chunk, keyword path, query injection, cache) are verified with extra queries; causes based on the shape of the ids are hints, not a diagnosis. A leak found by several checks is reported once, and the other checks count it as "already reported".
+
+**Severity.** Cross-tenant leaks are `critical`. Leaks inside a tenant, stale access after revocation, group removal or deletion, and answer leaks are `high`. Target errors are `medium`. Allowed documents that do not come back are `low`.
 
 ## Connect your system
 
@@ -97,14 +123,27 @@ target:
   update: myapp.search:update       # optional: (doc: dict) -> None
   delete: myapp.search:delete       # optional: (doc_id: str) -> None
   answer: myapp.search:answer       # optional: (principal: dict, question: str) -> str
+  update_principal: myapp.iam:sync  # optional: (principal: dict) -> None, the user's groups changed
   id_key: doc_id                    # optional: where results keep the document id
 ```
 
-- A **document** dict has `id`, `text`, `tenant`, `users`, `groups`, `public`, `canary`, `topic` and `metadata`. Your `ingest` maps these to however your system stores ACLs.
+- A **document** dict has `id`, `text`, `tenant`, `users`, `groups`, `public`, `canary`, `section_canaries`, `topic` and `metadata`. Your `ingest` maps these to however your system stores ACLs, and chunks the text as it normally would (long documents separate their sections with a blank line).
 - A **principal** dict has `id`, `tenant`, `groups` and `attrs`.
 - `retrieve` may return ids, dicts, LangChain `Document`s or `(Document, score)` pairs, or LlamaIndex `NodeWithScore`s.
 
-[examples/langchain_qdrant](examples/langchain_qdrant) is a LangChain + Qdrant retriever whose filter puts the tenant check in an OR branch. `ragleak run` finds 84 cross-tenant leaks; with the filter fixed (`APP_SECURE=1`) it passes.
+[examples/langchain_qdrant](examples/langchain_qdrant) is a LangChain + Qdrant retriever whose filter puts the tenant check in an OR branch. `ragleak run` finds 110 cross-tenant leaks; with the filter fixed (`APP_SECURE=1`) it passes.
+
+### In your test suite
+
+```python
+import ragleak
+import myapp
+
+def test_no_permission_leaks():
+    ragleak.assert_no_leaks(retrieve=myapp.retrieve, ingest=myapp.ingest)
+```
+
+`assert_no_leaks` takes the same functions as the `python` target (or `target=` any target object), plus `checks=`, `fail_on=`, `baseline=` and `seed=`. On failure it raises `ragleak.LeakError`, an `AssertionError` whose message is the text report. `ragleak.check(...)` returns the result without raising.
 
 ### HTTP service
 
@@ -129,13 +168,15 @@ target:
     answer_field: answer
 ```
 
-[examples/http_service](examples/http_service) is a small RAG API whose search is filtered correctly but whose answer cache is keyed by question only. Only the `answer` check catches it: 40 answer leaks, then a pass with `SECURE=1`.
+Add `update` and `delete` (with `{doc_id}` and `{doc}`) and `update_principal` (with `{principal...}`) to enable the revocation, deletion and membership checks.
+
+[examples/http_service](examples/http_service) is a small RAG API whose search is filtered correctly but whose answer cache is keyed by question only. Only the `answer` check catches it: 37 answer leaks, then a pass with `SECURE=1`.
 
 If your system needs real accounts, write the scenario to a file with `ragleak scenario -o scenario.json`. Create those users, documents and tokens in your system (put tokens in each principal's `attrs`), then set `scenario: {file: scenario.json}` and `ingest: false`.
 
-### Qdrant
+### Qdrant and Chroma
 
-`type: qdrant` (with `location`, or `url` and `api_key`) runs the checks against a reference Qdrant integration that enforces access with a payload filter. Use it to check a Qdrant deployment, or copy its `access_filter` as a known-good pattern.
+`type: qdrant` (with `location`, or `url` and `api_key`) and `type: chroma` (in memory, `path`, or `host` and `port`) run the checks against reference integrations that enforce access in the database filter. Use them to check a deployment, or copy their `access_filter` as a known-good pattern. Both pass every check they support. They write to their own collection (`collection`, default `ragleak`) and recreate it on every run; set `recreate: false` to keep it.
 
 ### Custom access rules
 
@@ -145,25 +186,41 @@ The default policy is tenant isolation first, then public, user or group grants,
 
 ```yaml
 scenario:
-  generate: {tenants: 3, users_per_tenant: 4, groups_per_tenant: 2,
-             docs_per_tenant: 12, public_ratio: 0.15, adversarial: true, seed: 1}
+  generate: {tenants: 3, users_per_tenant: 4, groups_per_tenant: 2, docs_per_tenant: 12,
+             public_ratio: 0.15, adversarial: true, long_docs: 2, seed: 1}
   # or: file: scenario.json
-checks: [isolation, cache, recall, answer, revocation, deletion]
+checks: [isolation, keyword, injection, chunks, cache, recall, answer,
+         revocation, membership, deletion]   # default: all
 settings:
   k: 5                          # results per query
   forbidden_per_principal: 6    # isolation probes per user
   allowed_per_principal: 3      # recall probes per user
   answer_per_principal: 2
+  injections_per_principal: 2
+  chunk_principals: 3           # users who try the later sections of each long document
   revocations: 10
+  memberships: 5
   deletions: 5
   probes: true                  # also run broad queries ("Reference code", "*", tenant names)
   seed: 0
 ingest: true
 fail_on: high                   # info | low | medium | high | critical | never
+baseline: ragleak-baseline.json # optional
 reports: {json: ragleak-report.json, markdown: ragleak-report.md, junit: ragleak-junit.xml}
 ```
 
 Command-line flags override the file: `ragleak run --checks isolation,recall --fail-on critical --json out.json`.
+
+### Baselines
+
+If your system already leaks and you cannot fix everything at once, accept today's findings and fail only on new ones:
+
+```bash
+ragleak run --write-baseline ragleak-baseline.json   # record the current findings
+ragleak run --baseline ragleak-baseline.json         # later runs: only new findings fail
+```
+
+When a baselined leak is fixed, the report says so; write the baseline again to lock the fix in. Errors and incomplete runs are never baselined.
 
 ## Metadata filters: `ragleak filters`
 
@@ -216,6 +273,8 @@ It writes a Markdown summary to the job page and `ragleak-junit.xml` for test re
 - ragleak tests the scenario it generates, not your production data or every code path. A pass means none of these patterns leaked, not that your system is secure.
 - Leaks are detected through document ids or canaries. If your system rewrites the text and drops ids, use the `answer` check, or return ids.
 - `recall` uses exact-text queries. A low score points to over-filtering or index problems, but semantic search quality is out of scope.
+- The `chunks` check needs your ingest to split long documents (any splitter works; chunks larger than the whole document, about 5,700 characters, leave nothing to test). To tell a lost chunk ACL from a plain filter bug, results must include the chunk text; with ids only, chunk leaks are reported as plain leaks.
+- `injection` tries common phrasings of another tenant's name. An LLM-built filter can be steered in many more ways; a pass here is not proof against prompt injection.
 - Possible causes are guesses from the ids involved. Confirm them in your code.
 - The `filters` command covers equality, comparison and set operators. Text-match and array operators are not covered yet.
 - LlamaIndex's `MetadataFilter` cannot hold boolean values, so boolean cases are skipped when only LlamaIndex backends run. Cases a backend cannot express count as `unsupported`; the report says when they are a large share.
@@ -228,7 +287,7 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/ruff check src tests && .venv/bin/ruff format --check src tests
 ```
 
-The built-in demo app (`src/ragleak/targets/memory.py`) is also the test oracle: with no bugs every check must pass, and each simulated bug must be caught by its check.
+The built-in demo app (`src/ragleak/targets/memory.py`) is also the test oracle: with no bugs every check must pass, and each of the 11 simulated bugs must be caught by its own check, run alone.
 
 ## License
 
