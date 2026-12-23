@@ -1,0 +1,59 @@
+name: Action
+
+# Runs the GitHub Action in this repository (uses: ./) against the built-in
+# demo app, installing ragleak from this checkout: once on the fixed app,
+# which must pass, and once with a bug, which must fail the step.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  passes-on-fixed-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write a config for the fixed demo app
+        run: |
+          printf 'target: {type: memory}\n' > selftest.yaml
+      - id: ragleak
+        uses: ./
+        with:
+          config: selftest.yaml
+          install: "."
+      - name: Check the outputs
+        env:
+          CODE: ${{ steps.ragleak.outputs.exit-code }}
+        run: |
+          test "$CODE" = "0"
+          test -s ragleak-report.md && test -s ragleak-report.json && test -s ragleak-junit.xml
+
+  fails-on-a-leak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write a config for the demo app with a bug
+        run: |
+          printf 'target: {type: memory, bugs: [stale-acl]}\n' > selftest.yaml
+      - id: ragleak
+        uses: ./
+        continue-on-error: true
+        with:
+          config: selftest.yaml
+          install: "."
+      - name: Check that the leak failed the step
+        env:
+          OUTCOME: ${{ steps.ragleak.outcome }}
+          CODE: ${{ steps.ragleak.outputs.exit-code }}
+        run: |
+          echo "outcome=$OUTCOME exit-code=$CODE"
+          test "$OUTCOME" = "failure"
+          test "$CODE" = "1"
+          grep -q "stale-after-revoke" ragleak-report.json
