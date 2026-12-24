@@ -128,7 +128,7 @@ ragleak run
 **In GitHub Actions**:
 
 ```yaml
-- uses: actions/setup-python@v5
+- uses: actions/setup-python@v7
   with:
     python-version: "3.12"
 - uses: princeizhere/ragleak@v0.3.0
@@ -382,7 +382,7 @@ When a baselined leak is fixed, the report says so; write the baseline again to 
 Add the GitHub Action to a workflow that starts your test environment:
 
 ```yaml
-- uses: actions/setup-python@v5
+- uses: actions/setup-python@v7
   with:
     python-version: "3.12"
 - uses: princeizhere/ragleak@v0.3.0
